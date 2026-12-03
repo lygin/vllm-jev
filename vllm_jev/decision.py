@@ -3,6 +3,7 @@
 import asyncio
 import json
 import math
+import os
 import re
 import secrets
 import time
@@ -18,6 +19,18 @@ from vllm import PoolingParams
 
 from .decision_protocols import jevk5_prompt, mica_prompt, packed_slots, task_prompt
 from .decision_template import current_template
+
+# Protocols that read out only at each row's final token. Their requests ask
+# vLLM for that one last-position state (`embed` with LAST pooling) instead of
+# every token's, which is the pooling equivalent of the release's own vLLM
+# server asking for `logprob_token_ids`: the engine returns one vector per row
+# rather than the whole hidden-state sequence.
+LAST_POSITION_PROTOCOLS = (
+    "decider_slot_v1",
+    "task_json_v1",
+    "mica_labels_v1",
+    "jevk5_letters_v1",
+)
 
 # Leading ordinal on a Score level description ("3: agree", "- 3 : agree").
 # Kept out of the f-string that strips it: an f-string expression part may not
@@ -163,6 +176,7 @@ class DecisionCompiler:
         self.model_names = [model_id] if isinstance(model_id, str) else model_id
         self.model_id = self.model_names[0]
         self.protocol = self.manifest["prompt_protocol"]
+        self.last_position = self.protocol in LAST_POSITION_PROTOCOLS
         self.max_length = min(max_length, self.manifest["max_length"])
         self.labels = self.manifest.get("labels", [])
         self.special = self.manifest.get("markers", [])
@@ -499,6 +513,13 @@ class DecisionService:
         self.model_id = self.model_names[0]
         self.compiler = DecisionCompiler(checkpoint, self.model_names, max_length)
         self.head = load_file(str(checkpoint / "decision_head.safetensors"))
+        # Decider reads out only at the last token, after its state-first
+        # prompt, so the questions of a request may reuse the cached state
+        # prefix; vLLM then returns just the states of the uncached tail.
+        self.read_prefix_cache = (
+            self.compiler.protocol == "decider_slot_v1"
+            and os.environ.get("VLLM_JEV_DECIDER_PREFIX_CACHE") != "0"
+        )
         self.semaphore = asyncio.Semaphore(max_inflight)
         self.compile_lock = asyncio.Lock()
 
@@ -534,21 +555,39 @@ class DecisionService:
                 async for output in self.engine_client.encode(
                     prompt={"prompt_token_ids": ids, "cache_salt": salt},
                     pooling_params=PoolingParams(
-                        task="token_embed", use_activation=False
+                        task=(
+                            "embed" if self.compiler.last_position else "token_embed"
+                        ),
+                        use_activation=False,
+                        skip_reading_prefix_cache=not self.read_prefix_cache,
                     ),
                     request_id=request_id,
                 ):
                     final = output
                 if final is None or not final.finished or final.prompt_token_ids != ids:
                     raise RuntimeError("vLLM did not return expected decision tokens")
+                width = self.compiler.manifest["hidden_size"]
                 hidden = torch.as_tensor(final.outputs.data)
-                if hidden.shape != (len(ids), self.compiler.manifest["hidden_size"]):
-                    raise RuntimeError("vLLM returned incomplete decision states")
-                # Advanced indexing owns its storage; the completed task must not
-                # retain the full token-embedding response until all questions finish.
-                hidden = hidden[positions]
+                if self.compiler.last_position:
+                    # LAST pooling already returns the row's final state, so a
+                    # cache hit cannot shift the readout position.
+                    if positions != [len(ids) - 1] or hidden.numel() != width:
+                        raise RuntimeError("vLLM returned incomplete decision states")
+                    hidden = hidden.reshape(1, width)
+                else:
+                    if hidden.ndim != 2 or hidden.shape[1] != width:
+                        raise RuntimeError("vLLM returned incomplete decision states")
+                    # A prefix-cache hit leaves out the cached states.
+                    offset = len(ids) - hidden.shape[0]
+                    limit = min(positions) if self.read_prefix_cache else 0
+                    if not 0 <= offset <= limit:
+                        raise RuntimeError("vLLM returned incomplete decision states")
+                    # Advanced indexing owns its storage; the completed task must
+                    # not retain the full token-embedding response until all
+                    # questions finish.
+                    hidden = hidden[[position - offset for position in positions]]
                 complete = True
-                return hidden
+                return hidden, int(final.num_cached_tokens)
             finally:
                 if not complete:
                     with suppress(Exception):
@@ -560,7 +599,7 @@ class DecisionService:
         slots = readouts[key]
         if key not in encoded:
             encoded[key] = asyncio.create_task(self._encode(ids, salt, list(slots)))
-        hidden = await encoded[key]
+        hidden, _ = await encoded[key]
         return self._probabilities(hidden, [slots[p] for p in positions], count, kind)
 
     async def systemone(self, payload):
@@ -604,5 +643,8 @@ class DecisionService:
             "answers": answers,
             "usage": {"input_tokens": input_tokens, "output_tokens": 0},
             "internal_usage": {"compute_tokens": compute_tokens},
-            "metadata": {"inference_seconds": time.perf_counter() - started},
+            "metadata": {
+                "cached_tokens": sum(task.result()[1] for task in encoded.values()),
+                "inference_seconds": time.perf_counter() - started,
+            },
         }

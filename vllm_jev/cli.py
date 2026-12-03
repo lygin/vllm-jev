@@ -359,7 +359,23 @@ def main() -> None:
             "--gpu-memory-utilization 0.9 --host 127.0.0.1 --port 8795"
         ).split()
     if is_decision:
+        from .decision import LAST_POSITION_PROTOCOLS
+
+        decisions = json.loads(decision_manifest.read_text())
         defaults[defaults.index("--convert") + 1] = "embed"
+        # Serve the release's own state/question budget instead of the 4,096
+        # default: reads that only need the last token use LAST pooling, and
+        # every other protocol reads the full token states.
+        if decisions.get("max_length"):
+            defaults[defaults.index("--max-model-len") + 1] = str(
+                decisions["max_length"] + 1
+            )
+        pooler = (
+            {"task": "embed", "seq_pooling_type": "LAST"}
+            if decisions["prompt_protocol"] in LAST_POSITION_PROTOCOLS
+            else {"task": "token_embed"}
+        )
+        decision_pooler = json.dumps(pooler)
         defaults.extend(["--dtype", "bfloat16"])
     if is_jevany_pointer:
         jevany_pointer = json.loads(jevany_pointer_manifest.read_text())
@@ -482,15 +498,9 @@ def main() -> None:
                 json.dumps({"image": 8, "video": 1}),
             ]
         )
-    if (
-        is_valen
-        or is_vjev
-        or is_laya
-        or is_decision
-        or is_jevany_pointer
-        or is_rsijev
-        or is_clef
-    ):
+    if is_decision:
+        defaults.extend(["--pooler-config", decision_pooler])
+    elif is_valen or is_vjev or is_laya or is_jevany_pointer or is_rsijev or is_clef:
         defaults.extend(["--pooler-config", '{"task":"token_embed"}'])
     command = [
         sys.executable,
