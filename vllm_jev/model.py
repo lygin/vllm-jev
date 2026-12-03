@@ -198,6 +198,17 @@ class VllmD3Qwen35ForEmbedding(
                 )
 
 
+class VllmImajevQwen35ForEmbedding(
+    as_embedding_model(_d3_qwen35.Qwen3_5ForConditionalGeneration)
+):
+    """Native causal Qwen3.5 last-token states for imajev's code readout.
+
+    The export merges the release's LoRA into a standard Qwen3.5 checkpoint,
+    so weight names and causal attention are the base's. Builds on the
+    platform's own Qwen3.5 layers, as d3 does.
+    """
+
+
 class VllmJevQwen3ForTokenEmbedding(as_embedding_model(Qwen3ForCausalLM)):
     """Native Qwen3 token embeddings for marker-position decision heads."""
 

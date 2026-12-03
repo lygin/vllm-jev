@@ -64,6 +64,7 @@ Input support depends on the model:
 | [Rover00/WeMM-JEV](https://huggingface.co/Rover00/WeMM-JEV) (27B) | Text, images | Linux | `vllm-jev serve Rover00/WeMM-JEV` |
 | [perplexity-ai/pplx-decider-v1.3](https://huggingface.co/perplexity-ai/pplx-decider-v1.3) (27B) | Text, images | Linux | `vllm-jev serve perplexity-ai/pplx-decider-v1.3` |
 | [perplexity-ai/pplx-decider-flash-v1.3](https://huggingface.co/perplexity-ai/pplx-decider-flash-v1.3) (4B) | Text, images | Linux | `vllm-jev serve perplexity-ai/pplx-decider-flash-v1.3` |
+| [mohit67890/imajev-4b](https://huggingface.co/mohit67890/imajev-4b) | Text, images | Linux | `vllm-jev serve mohit67890/imajev-4b` |
 
 Use `yah01/vjev-vision` for the current vjev release; the pilot is an earlier checkpoint. Both were trained on single images.
 
@@ -222,6 +223,42 @@ First use downloads the pinned release (about 9 GB for flash, 52 GB for the 27B 
 - As for WeMM-JEV, chunked prefill and prefix caching are disabled, and the server uses vLLM's V1 model runner.
 
 Responses follow the release: Choice returns `choice`, `probabilities` and a `confidence` that rescales the top probability above uniform to [0, 1]; Noul returns `noul`; Score returns `score`, `probabilities`, `legend` and a distance-based `confidence`. The calibrated temperature saved with the release is applied. vLLM's kernels differ from the release's SDPA path, so probabilities can differ slightly and near-ties can flip.
+
+### imajev
+
+[imajev-4b](https://huggingface.co/mohit67890/imajev-4b) is a decision model for photos checked against a record: a rank-64 LoRA on Qwen3.5-4B with a 256-code readout (255 options plus `unknown`). It runs on Linux and answers Choice, Noul, Score and `multi` (pick all that apply) through `/v1/systemone`. Every answer also reports `unknown_probability` and `abstained`.
+
+```bash
+vllm-jev serve mohit67890/imajev-4b
+```
+
+First use downloads the pinned adapter, readout and calibration files (about 0.5 GB; the MLX copy is skipped), checks them against the release's `SHA256SUMS`, downloads the pinned Qwen3.5-4B base (about 9 GB) into the Hugging Face cache, and merges the LoRA into it once: the low-rank product is formed in FP32 and rounded once to bf16, as the release server's `--merge-lora`. A release already on disk can be served with `vllm-jev serve /path/to/imajev-4b`; it still fetches the base its `adapter_config.json` names. The optional protocol name is `imajev_readout_v1`.
+
+- Each question is shown in up to four cyclic option orders, one sequence each, and the answers' log-probabilities are averaged; this is the release's recommended `--rotations 4`. Set `VLLM_JEV_IMAJEV_ROTATIONS=1` for its single pass, which is about four times cheaper.
+- The release's calibration is applied: `calibration-rot4.json` with several orders, `calibration.json` with one. Set `VLLM_JEV_IMAJEV_CALIBRATION` to `modality` (adds a photo-only temperature for requests with images and an empty state), `none` (raw probabilities), or the path of your own calibration JSON.
+- Up to 8 questions per request; a `multi` question with up to 32 labels becomes one Noul per label, at most 64 decisions in all. Choice takes 2–254 options, Score 2–10 levels; question and description texts take at most 2,000 characters and option names 128.
+- Images: up to two JPEG, PNG or WebP data URLs (first = reference, second = target), in the top-level `images` list or as `data:image/...;base64,...` strings inside the state, where each becomes `[image N]`. Each image is at most 20 MiB and 20 megapixels and is not resized before the processor, so large photos take many tokens. Videos are not supported.
+- The state is an object or text of at most 128 KB, nested at most 8 levels; other JSON values are kept under a `state` key. Images precede the prompt; the prompt is the release's standard layout: an instruction line, `State:` with the state as sorted JSON, `Question:`, then one coded line per answer with `unknown` last.
+- The default limit is 4,096 tokens per sequence, including image tokens, as in the release server (training used at most 4,096). Overlong requests are rejected, never truncated. Raise the limit with `--max-model-len`.
+- The backbone stays causal, so prefix caching remains on. A fresh cache namespace per request lets its option orders and questions reuse their shared image and state prefix; `cache_salt` is not accepted.
+- The release's think-if-unsure mode is not served: a request whose `thinking.mode` is not `off` returns 422. `context_order`, `instructions-first`, and state/instruction wrappers move the state, question and option blocks after the instruction line; the model was trained on the native order.
+
+```json
+{
+  "state": {"listing": {"title": "Men's suede boat shoes", "color": "red"}},
+  "images": ["data:image/jpeg;base64,..."],
+  "questions": {
+    "contradicted_field": {
+      "type": "choice",
+      "instructions": "Which field of `listing` does this photo contradict?",
+      "criteria": {"listing.color": null, "none of these": "the photo agrees with every field"}
+    },
+    "color_matches": {"type": "noul", "instructions": "The product in the photo matches `listing.color`."}
+  }
+}
+```
+
+Responses follow the release: Choice and Score probabilities cover the listed answers, with `confidence` scaled down by the unknown mass; Noul returns `noul` as P(yes) plus half of P(unknown); `multi` returns the selected `labels`, each label's `noul` as `probabilities`, and `unknown_probabilities`. Calibrated answers carry `calibration_version`. The served weights are the merged bf16 model the release calls `--merge-lora`; the release's default keeps the LoRA unmerged, and vLLM's kernels differ from its PyTorch path, so probabilities can differ slightly and near-ties can flip.
 
 ## Serving options
 

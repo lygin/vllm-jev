@@ -67,6 +67,10 @@ def verify(path: Path, *, full: bool = True) -> dict:
         from .d3_export import verify_d3
 
         return verify_d3(path, full=full)
+    if (path / "imajev_manifest.json").is_file():
+        from .imajev_export import verify_imajev
+
+        return verify_imajev(path, full=full)
     if (path / "jevany_pointer_manifest.json").is_file():
         from .jevany_export import verify_jevany_pointer
 

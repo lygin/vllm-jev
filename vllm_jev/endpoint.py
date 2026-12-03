@@ -54,12 +54,14 @@ class SystemOneRequest(BaseModel):
         strict=True,
         description="Shared prefix-cache namespace for requests from a trusted caller.",
     )
-    # Clef and d3 take images beside the state, as their model cards document;
-    # only Clef also takes videos.
+    # Clef, d3 and imajev take images beside the state, as their model cards
+    # document; only Clef also takes videos.
     images: list[Any] | None = None
     videos: list[Any] | None = None
     # JevAny preserves its training wire format: [{type: "image", uri: "..."}].
     media: list[Any] | None = None
+    # imajev's think-if-unsure switch; only its single pass ("off") is served.
+    thinking: Any = None
 
 
 async def _gather_cancel_on_error(coroutines):
@@ -602,13 +604,14 @@ class JevEndpointPlugin:
                     )
             clef = getattr(raw_request.app.state, "vllm_clef_service", None)
             d3 = getattr(raw_request.app.state, "vllm_d3_service", None)
+            imajev = getattr(raw_request.app.state, "vllm_imajev_service", None)
             if (payload.videos and clef is None) or (
-                payload.images and clef is None and d3 is None
+                payload.images and clef is None and d3 is None and imajev is None
             ):
                 raise HTTPException(
                     status_code=422,
                     detail="top-level images and videos are supported only by Clef; "
-                    "d3 models take images",
+                    "d3 and imajev models take images",
                 )
             jevany_pointer = getattr(
                 raw_request.app.state, "vllm_jevany_pointer_service", None
@@ -622,6 +625,11 @@ class JevEndpointPlugin:
             if d3 is not None:
                 try:
                     return await d3.systemone(payload)
+                except ValueError as error:
+                    raise HTTPException(status_code=422, detail=str(error)) from error
+            if imajev is not None:
+                try:
+                    return await imajev.systemone(payload)
                 except ValueError as error:
                     raise HTTPException(status_code=422, detail=str(error)) from error
             if jevany_pointer is not None:
@@ -681,6 +689,7 @@ class JevEndpointPlugin:
         state.vllm_clef_service = None
         state.vllm_jevany_pointer_service = None
         state.vllm_d3_service = None
+        state.vllm_imajev_service = None
         manifest = Path(args.model) / "jev_manifest.json"
         valen_manifest = Path(args.model) / "valen_manifest.json"
         vjev_manifest = Path(args.model) / "vjev_manifest.json"
@@ -692,6 +701,7 @@ class JevEndpointPlugin:
             Path(args.model) / "jevany_pointer_manifest.json"
         )
         d3_manifest = Path(args.model) / "d3_manifest.json"
+        imajev_manifest = Path(args.model) / "imajev_manifest.json"
         if engine_client is None or not (
             manifest.is_file()
             or valen_manifest.is_file()
@@ -702,6 +712,7 @@ class JevEndpointPlugin:
             or clef_manifest.is_file()
             or jevany_pointer_manifest.is_file()
             or d3_manifest.is_file()
+            or imajev_manifest.is_file()
         ):
             return
         max_inflight = int(os.environ.get("VLLM_JEV_MAX_INFLIGHT", "128"))
@@ -718,6 +729,17 @@ class JevEndpointPlugin:
                 engine_client,
                 Path(args.model),
                 getattr(args, "served_model_name", None) or service.label,
+                engine_client.model_config.max_model_len - 1,
+                max_inflight=max_inflight,
+            )
+            return
+        if imajev_manifest.is_file():
+            from .imajev import ImajevService
+
+            state.vllm_imajev_service = ImajevService(
+                engine_client,
+                Path(args.model),
+                getattr(args, "served_model_name", None) or ImajevService.label,
                 engine_client.model_config.max_model_len - 1,
                 max_inflight=max_inflight,
             )

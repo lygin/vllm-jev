@@ -124,6 +124,7 @@ Choose a checkpoint for your platform and run its command. Linux uses native vLL
 | [Rover00/WeMM-JEV](https://huggingface.co/Rover00/WeMM-JEV) (27B) | Text, images | Linux | `vllm-jev serve Rover00/WeMM-JEV` |
 | [perplexity-ai/pplx-decider-v1.3](https://huggingface.co/perplexity-ai/pplx-decider-v1.3) (27B) | Text, images | Linux | `vllm-jev serve perplexity-ai/pplx-decider-v1.3` |
 | [perplexity-ai/pplx-decider-flash-v1.3](https://huggingface.co/perplexity-ai/pplx-decider-flash-v1.3) (4B) | Text, images | Linux | `vllm-jev serve perplexity-ai/pplx-decider-flash-v1.3` |
+| [mohit67890/imajev-4b](https://huggingface.co/mohit67890/imajev-4b) | Text, images | Linux | `vllm-jev serve mohit67890/imajev-4b` |
 
 <a id="rsi-jev-experimental"></a>
 <a id="clef-experimental"></a>
@@ -135,6 +136,8 @@ The JevAny Pointer adapter was contributed by [heshien / AsirAsir02 (PR #9)](htt
 WeMM-JEV uses the d3 code-readout format with bidirectional full-attention layers; see the [WeMM-JEV guide](docs/guide.md#wemm-jev-d3) for image requests and limits.
 
 pplx-decider v1.3 (27B and 4B flash) uses Perplexity's chunked readout protocol on the same bidirectional backbone; see the [pplx-decider guide](docs/guide.md#pplx-decider). Locate span extraction is not supported.
+
+imajev-4b is a LoRA and 256-code readout on Qwen3.5-4B that answers with an explicit `unknown` and takes up to two photos; see the [imajev guide](docs/guide.md#imajev). Its think-if-unsure mode is not served.
 
 ### Additional decision models (experimental)
 

@@ -58,6 +58,7 @@ def main() -> None:
             "jevany_pointer_v1",
             "d3_code_readout_v1",
             "pplx_joint_readout_v4",
+            "imajev_readout_v1",
             "kev_pointer_v1",
             "decider_slot_v1",
             "task_json_v1",
@@ -148,6 +149,7 @@ def main() -> None:
         clef_manifest = checkpoint / "clef_manifest.json"
         jevany_pointer_manifest = checkpoint / "jevany_pointer_manifest.json"
         d3_manifest = checkpoint / "d3_manifest.json"
+        imajev_manifest = checkpoint / "imajev_manifest.json"
         if sys.platform == "darwin" and rsijev_manifest.is_file():
             parser.error("RSI-Jev serving requires Linux and native vLLM")
         if sys.platform == "darwin" and clef_manifest.is_file():
@@ -156,6 +158,8 @@ def main() -> None:
             parser.error("JevAny Pointer serving requires Linux and native vLLM")
         if sys.platform == "darwin" and d3_manifest.is_file():
             parser.error("d3 serving requires Linux and native vLLM")
+        if sys.platform == "darwin" and imajev_manifest.is_file():
+            parser.error("imajev serving requires Linux and native vLLM")
         if sys.platform == "darwin" and (checkpoint / "rl_agent_config.json").is_file():
             from .mac_laya import identify_source
 
@@ -169,6 +173,7 @@ def main() -> None:
                 decision_manifest,
                 jevany_pointer_manifest,
                 d3_manifest,
+                imajev_manifest,
                 rsijev_manifest,
                 clef_manifest,
                 vjev_manifest,
@@ -205,6 +210,8 @@ def main() -> None:
                         if jevany_pointer_manifest.is_file()
                         else d3_manifest
                         if d3_manifest.is_file()
+                        else imajev_manifest
+                        if imajev_manifest.is_file()
                         else rsijev_manifest
                         if rsijev_manifest.is_file()
                         else clef_manifest
@@ -219,6 +226,7 @@ def main() -> None:
                 if decision_manifest.is_file()
                 or jevany_pointer_manifest.is_file()
                 or d3_manifest.is_file()
+                or imajev_manifest.is_file()
                 or rsijev_manifest.is_file()
                 or clef_manifest.is_file()
                 or vjev_manifest.is_file()
@@ -248,6 +256,8 @@ def main() -> None:
             or model_id.startswith("perplexity-ai/pplx-decider")
         ):
             parser.error("d3 serving requires Linux and native vLLM")
+        if sys.platform == "darwin" and model_id.startswith("mohit67890/imajev"):
+            parser.error("imajev serving requires Linux and native vLLM")
         checkpoint = workspace / "checkpoint" / model_id
         prepare = [
             "-m",
@@ -276,9 +286,11 @@ def main() -> None:
     clef_manifest = checkpoint / "clef_manifest.json"
     jevany_pointer_manifest = checkpoint / "jevany_pointer_manifest.json"
     d3_manifest = checkpoint / "d3_manifest.json"
+    imajev_manifest = checkpoint / "imajev_manifest.json"
     is_decision = decision_manifest.is_file()
     is_jevany_pointer = jevany_pointer_manifest.is_file()
     is_d3 = d3_manifest.is_file()
+    is_imajev = imajev_manifest.is_file()
     is_rsijev = rsijev_manifest.is_file()
     is_clef = clef_manifest.is_file()
     is_valen = valen_manifest.is_file()
@@ -294,6 +306,8 @@ def main() -> None:
             if is_jevany_pointer
             else d3_manifest
             if is_d3
+            else imajev_manifest
+            if is_imajev
             else rsijev_manifest
             if is_rsijev
             else clef_manifest
@@ -364,7 +378,9 @@ def main() -> None:
                 "--limit-mm-per-prompt",
                 json.dumps({"image": jevany_pointer["max_images"], "video": 0}),
                 "--mm-processor-kwargs",
-                json.dumps({"size": {"shortest_edge": 32 * 32, "longest_edge": 512 * 512}}),
+                json.dumps(
+                    {"size": {"shortest_edge": 32 * 32, "longest_edge": 512 * 512}}
+                ),
             ]
         )
     if is_d3:
@@ -398,9 +414,32 @@ def main() -> None:
                 "--dtype",
                 "bfloat16",
                 "--limit-mm-per-prompt",
-                json.dumps({"image": d3["max_images"] if d3["vision"] else 0, "video": 0}),
+                json.dumps(
+                    {"image": d3["max_images"] if d3["vision"] else 0, "video": 0}
+                ),
                 "--mm-processor-kwargs",
                 json.dumps({"size": image_size(d3)}),
+                "--pooler-config",
+                '{"task":"embed","seq_pooling_type":"LAST"}',
+            ]
+        )
+    if is_imajev:
+        from .imajev import SERVE_MAX_LENGTH as IMAJEV_MAX_LENGTH
+
+        imajev = json.loads(imajev_manifest.read_text())
+        # Leave the scheduler's final slot outside the prompt limit.
+        defaults[defaults.index("--max-model-len") + 1] = str(
+            (imajev["max_length"] or imajev["default_max_length"] or IMAJEV_MAX_LENGTH)
+            + 1
+        )
+        # The backbone stays causal, so the option orders and questions of a
+        # request reuse their shared image and state prefix.
+        defaults.extend(
+            [
+                "--dtype",
+                "bfloat16",
+                "--limit-mm-per-prompt",
+                json.dumps({"image": imajev["max_images"], "video": 0}),
                 "--pooler-config",
                 '{"task":"embed","seq_pooling_type":"LAST"}',
             ]
