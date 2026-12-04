@@ -47,9 +47,11 @@ class Engine:
     def __init__(self, cached):
         self.cached = cached
         self.requests = []
+        self.salted = []
 
     async def encode(self, prompt, pooling_params, request_id):
         self.requests.append(pooling_params)
+        self.salted.append("cache_salt" in prompt)
         ids = prompt["prompt_token_ids"]
         rows = [
             torch.randn(HIDDEN, generator=torch.Generator().manual_seed(t * 7919 + i))
@@ -71,24 +73,66 @@ class Engine:
         pass
 
 
-class SlowEngine(Engine):
-    """Keep every encode in flight so concurrent submission is observable."""
+BLOCK = 8
 
-    def __init__(self, cached=0):
-        super().__init__(cached)
-        self.inflight = 0
-        self.peak = 0
+
+class SharingEngine(Engine):
+    """vLLM stand-in with a content-keyed, block-aligned prefix cache.
+
+    Blocks are keyed on the prompt tokens alone, the way vLLM hashes them once
+    no ``cache_salt`` is set. A row looks up only the blocks committed before
+    it started, so rows submitted together cannot see each other's prefixes,
+    while rows of a later request see everything an earlier one committed.
+    """
+
+    def __init__(self):
+        super().__init__(cached=0)
+        self.hits = []
+        self.committed = set()
+
+    def _hit(self, salt, ids, committed):
+        limit = min(len(ids) - 1, len(ids) // BLOCK * BLOCK)
+        hit = 0
+        for end in range(BLOCK, limit + 1, BLOCK):
+            if (salt, tuple(ids[:end])) in committed:
+                hit = end
+        return hit
 
     async def encode(self, prompt, pooling_params, request_id):
-        self.inflight += 1
-        self.peak = max(self.peak, self.inflight)
+        self.requests.append(pooling_params)
+        self.salted.append("cache_salt" in prompt)
+        ids = prompt["prompt_token_ids"]
+        salt = prompt.get("cache_salt", "")
+        hit = (
+            0
+            if pooling_params.skip_reading_prefix_cache
+            else self._hit(salt, ids, frozenset(self.committed))
+        )
+        self.hits.append(hit)
+        rows = [
+            torch.randn(HIDDEN, generator=torch.Generator().manual_seed(t * 7919 + i))
+            for i, t in enumerate(ids)
+        ]
         try:
+            # Let every concurrently submitted row reach its lookup before any
+            # of them commits, which is how one engine batch behaves.
             for _ in range(3):
                 await asyncio.sleep(0)
-            async for output in super().encode(prompt, pooling_params, request_id):
-                yield output
+            if pooling_params.task == "embed":
+                data = rows[-1]
+            else:
+                data = torch.stack(rows)[hit:]
+            yield SimpleNamespace(
+                finished=True,
+                prompt_token_ids=ids,
+                num_cached_tokens=hit,
+                outputs=SimpleNamespace(data=data),
+            )
         finally:
-            self.inflight -= 1
+            # vLLM commits a request's blocks as it finishes, so rows submitted
+            # at the same moment cannot see each other's prefixes.
+            for end in range(BLOCK, len(ids) // BLOCK * BLOCK + 1, BLOCK):
+                self.committed.add((salt, tuple(ids[:end])))
 
 
 def service(tmp_path, engine, protocol="decider_slot_v1"):
@@ -125,22 +169,41 @@ def ask_one(decision, name):
     return asyncio.run(decision.systemone(payload))
 
 
-def test_questions_of_a_request_share_one_forward(tmp_path, monkeypatch):
+def test_a_later_request_reuses_the_state_prefix(tmp_path, monkeypatch):
     monkeypatch.delenv("VLLM_JEV_DECIDER_PREFIX_CACHE", raising=False)
-    # The released server scores a request's questions as separate rows of one
-    # forward. Submitting them one at a time would prefill the state per row.
-    engine = SlowEngine()
-    together = ask(service(tmp_path, engine))
-    assert [p.task for p in engine.requests] == ["embed"] * 3
-    assert engine.peak == 3
+    # The rows of one request go out together, so a fresh state pays its
+    # prefill per row. The workload repeats a state across requests, so once
+    # one request has warmed it every row of the next one hits it.
+    engine = SharingEngine()
+    decision = service(tmp_path, engine)
+    cold = ask(decision)
+    cold_hits = list(engine.hits)
+    warm = ask(decision)
+    warm_hits = engine.hits[len(cold_hits) :]
 
-    separate = {}
-    for name in QUESTIONS:
-        (tmp_path / name).mkdir()
-        separate[name] = ask_one(service(tmp_path / name, SlowEngine()), name)
-    assert together["answers"] == {
-        name: separate[name]["answers"][name] for name in QUESTIONS
-    }
+    assert engine.salted == [False] * 6
+    # Rows submitted together all look up before any commits, so a fresh state
+    # costs a prefill per row; that also pins the submission to one batch
+    # instead of one round trip per question.
+    assert cold_hits == [0, 0, 0]
+    assert all(hit > 0 for hit in warm_hits)
+    assert warm["answers"] == cold["answers"]
+    assert warm["metadata"]["cached_tokens"] > cold["metadata"]["cached_tokens"]
+
+
+def test_requests_do_not_namespace_the_prefix_cache(tmp_path, monkeypatch):
+    monkeypatch.delenv("VLLM_JEV_DECIDER_PREFIX_CACHE", raising=False)
+    # vLLM folds cache_salt into the first block's hash and every later hash
+    # chains from it, so any salt, random or state-derived, kept each request
+    # in its own namespace and no two requests could share a prefix. Without a
+    # salt the cache is keyed on token content alone, so a later request hits
+    # the state prefix an earlier one computed.
+    engine = Engine(cached=32)
+    decision = service(tmp_path, engine)
+    first = ask(decision)
+    second = ask(decision)
+    assert engine.salted == [False] * 6
+    assert first["answers"] == second["answers"]
 
 
 def test_decider_reads_cached_state_prefix(tmp_path, monkeypatch):

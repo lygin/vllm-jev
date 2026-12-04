@@ -5,7 +5,6 @@ import json
 import math
 import os
 import re
-import secrets
 import time
 import uuid
 from contextlib import suppress
@@ -546,14 +545,19 @@ class DecisionService:
             raise RuntimeError("decision head returned nonfinite logits")
         return torch.softmax(logits / temperature, -1).tolist()
 
-    async def _encode(self, ids, salt, positions):
+    async def _encode(self, ids, positions):
         request_id = f"decision-{uuid.uuid4().hex}"
         complete = False
         async with self.semaphore:
             try:
                 final = None
+                # No cache_salt: vLLM folds the salt into the first block's
+                # hash and every later hash chains from it, so any salt made
+                # each request a private namespace. Leaving it out keys the
+                # cache on token content alone, and requests that carry the
+                # same state then reuse the blocks an earlier one computed.
                 async for output in self.engine_client.encode(
-                    prompt={"prompt_token_ids": ids, "cache_salt": salt},
+                    prompt={"prompt_token_ids": ids},
                     pooling_params=PoolingParams(
                         task=(
                             "embed" if self.compiler.last_position else "token_embed"
@@ -607,20 +611,18 @@ class DecisionService:
             self.compile_lock, self.compiler.compile, payload
         )
         answers = {}
-        salt = secrets.token_hex(16)
         input_tokens = state_tokens
         compute_tokens = 0
         encoded = {}
         readouts = _readout_positions(prepared)
         try:
-            # The released server scores a request's questions as separate rows
-            # of one forward (decider/serve.py: independent rows, plan_batches).
             # Submit every row before awaiting the first answer so the engine
-            # co-batches those prefills instead of paying one per question.
+            # co-batches the prefills instead of paying one round trip per
+            # question. The state prefix is keyed on token content, and the
+            # workload repeats a state across requests, so once any request
+            # has warmed it every row here hits it.
             for ids, slots in readouts.items():
-                encoded[ids] = asyncio.create_task(
-                    self._encode(list(ids), salt, list(slots))
-                )
+                encoded[ids] = asyncio.create_task(self._encode(list(ids), list(slots)))
             for identifier, kind, keys, descriptions, isolated, rows in prepared:
                 probabilities = await _gather_cancel_on_error(
                     self._score(row, kind, encoded, readouts) for row in rows
