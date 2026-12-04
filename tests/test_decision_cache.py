@@ -71,6 +71,26 @@ class Engine:
         pass
 
 
+class SlowEngine(Engine):
+    """Keep every encode in flight so concurrent submission is observable."""
+
+    def __init__(self, cached=0):
+        super().__init__(cached)
+        self.inflight = 0
+        self.peak = 0
+
+    async def encode(self, prompt, pooling_params, request_id):
+        self.inflight += 1
+        self.peak = max(self.peak, self.inflight)
+        try:
+            for _ in range(3):
+                await asyncio.sleep(0)
+            async for output in super().encode(prompt, pooling_params, request_id):
+                yield output
+        finally:
+            self.inflight -= 1
+
+
 def service(tmp_path, engine, protocol="decider_slot_v1"):
     tokenizer = char_tokenizer(tmp_path)
     (tmp_path / "decision_manifest.json").write_text(
@@ -96,6 +116,31 @@ def service(tmp_path, engine, protocol="decider_slot_v1"):
 def ask(decision):
     payload = SimpleNamespace(model=None, state=STATE, questions=QUESTIONS)
     return asyncio.run(decision.systemone(payload))
+
+
+def ask_one(decision, name):
+    payload = SimpleNamespace(
+        model=None, state=STATE, questions={name: QUESTIONS[name]}
+    )
+    return asyncio.run(decision.systemone(payload))
+
+
+def test_questions_of_a_request_share_one_forward(tmp_path, monkeypatch):
+    monkeypatch.delenv("VLLM_JEV_DECIDER_PREFIX_CACHE", raising=False)
+    # The released server scores a request's questions as separate rows of one
+    # forward. Submitting them one at a time would prefill the state per row.
+    engine = SlowEngine()
+    together = ask(service(tmp_path, engine))
+    assert [p.task for p in engine.requests] == ["embed"] * 3
+    assert engine.peak == 3
+
+    separate = {}
+    for name in QUESTIONS:
+        (tmp_path / name).mkdir()
+        separate[name] = ask_one(service(tmp_path / name, SlowEngine()), name)
+    assert together["answers"] == {
+        name: separate[name]["answers"][name] for name in QUESTIONS
+    }
 
 
 def test_decider_reads_cached_state_prefix(tmp_path, monkeypatch):

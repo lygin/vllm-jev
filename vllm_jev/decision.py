@@ -593,13 +593,10 @@ class DecisionService:
                     with suppress(Exception):
                         await self.engine_client.abort(request_id)
 
-    async def _score(self, row, kind, salt, encoded, readouts):
+    async def _score(self, row, kind, encoded, readouts):
         ids, positions, count = row
-        key = tuple(ids)
-        slots = readouts[key]
-        if key not in encoded:
-            encoded[key] = asyncio.create_task(self._encode(ids, salt, list(slots)))
-        hidden, _ = await encoded[key]
+        hidden, _ = await encoded[tuple(ids)]
+        slots = readouts[tuple(ids)]
         return self._probabilities(hidden, [slots[p] for p in positions], count, kind)
 
     async def systemone(self, payload):
@@ -616,9 +613,17 @@ class DecisionService:
         encoded = {}
         readouts = _readout_positions(prepared)
         try:
+            # The released server scores a request's questions as separate rows
+            # of one forward (decider/serve.py: independent rows, plan_batches).
+            # Submit every row before awaiting the first answer so the engine
+            # co-batches those prefills instead of paying one per question.
+            for ids, slots in readouts.items():
+                encoded[ids] = asyncio.create_task(
+                    self._encode(list(ids), salt, list(slots))
+                )
             for identifier, kind, keys, descriptions, isolated, rows in prepared:
                 probabilities = await _gather_cancel_on_error(
-                    self._score(row, kind, salt, encoded, readouts) for row in rows
+                    self._score(row, kind, encoded, readouts) for row in rows
                 )
                 input_tokens += sum(len(row[0]) - state_tokens for row in rows)
                 compute_tokens = sum(len(ids) for ids in encoded)
