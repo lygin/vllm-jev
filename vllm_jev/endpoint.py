@@ -60,6 +60,9 @@ class SystemOneRequest(BaseModel):
     videos: list[Any] | None = None
     # JevAny preserves its training wire format: [{type: "image", uri: "..."}].
     media: list[Any] | None = None
+    # Decider's own wire field: false packs every question behind one copy of
+    # the state and reads each answer at its own slot of that one row.
+    independent: bool = Field(default=True, strict=True)
     # imajev's think-if-unsure switch; only its single pass ("off") is served.
     thinking: Any = None
 
@@ -622,6 +625,11 @@ class JevEndpointPlugin:
                     detail="top-level media is supported only by JevAny",
                 )
             decision = getattr(raw_request.app.state, "vllm_decision_service", None)
+            if not payload.independent and decision is None:
+                raise HTTPException(
+                    status_code=422,
+                    detail="independent=false is supported only by decider checkpoints",
+                )
             if d3 is not None:
                 try:
                     return await d3.systemone(payload)

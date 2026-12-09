@@ -401,6 +401,43 @@ class DecisionCompiler:
             raise ValueError("decision prompt exceeds model context")
         return ids, positions, len(options)
 
+    def _packed_row(self, base, questions):
+        """Decider's packed state-first row (decider.prompt.build): every question
+        block after the one state, each ending at its own ``Answer k: (`` slot.
+
+        Each block is encoded on its own, so the ids are those the release was
+        trained on; with one question this is exactly ``_row``."""
+
+        def encode(text):
+            return self.tokenizer.encode(text, add_special_tokens=False)
+
+        ids, positions, multi = list(base), [], len(questions) > 1
+        for k, (instructions, options) in enumerate(questions):
+            number = f" {k + 1}" if multi else ""
+            head = f"\n\nQuestion{number}: {instructions}\nOptions:"
+            tail = f"\nAnswer{number}: ("
+            if len(options) <= 10:
+                ids += encode(
+                    head
+                    + "".join(
+                        f"\n({self.labels[i]}) {o}" for i, o in enumerate(options)
+                    )
+                    + tail
+                )
+            else:
+                ids += encode(head)
+                for i, option in enumerate(options):
+                    ids += (
+                        encode("\n(")
+                        + [self.manifest["label_token_ids"][i]]
+                        + encode(") " + option)
+                    )
+                ids += encode(tail)
+            positions.append(len(ids) - 1)
+        if len(ids) > self.max_length:
+            raise ValueError("packed decision prompt exceeds model context")
+        return ids, positions
+
     def compile(self, payload):
         if payload.model not in (
             None,
@@ -410,6 +447,24 @@ class DecisionCompiler:
             raise ValueError("requested model is not loaded")
         if not 1 <= len(payload.questions) <= 64:
             raise ValueError("System One requires 1 to 64 questions")
+        # This-That always packs; "independent": false asks Decider to pack too.
+        # A single question is the same row either way, so it keeps its read.
+        independent = getattr(payload, "independent", True)
+        if not independent and self.protocol not in (
+            "decider_slot_v1",
+            "thisthat_slot_v1",
+        ):
+            raise ValueError("independent=false requires a Decider checkpoint")
+        packed = (
+            not independent
+            and self.protocol == "decider_slot_v1"
+            and len(payload.questions) > 1
+        )
+        if packed and (
+            current_template().instructions_first
+            or current_template().context_order is not None
+        ):
+            raise ValueError("independent=false requires the native state-first layout")
         if isinstance(payload.state, dict) and isinstance(
             payload.state.get("messages"), list
         ):
@@ -445,6 +500,7 @@ class DecisionCompiler:
         if state_tokens >= self.max_length:
             raise ValueError("decision state exceeds model context")
         prepared = []
+        blocks = []
         candidate_count = 0
         for identifier, spec in payload.questions.items():
             if not identifier or not isinstance(spec, dict):
@@ -456,8 +512,14 @@ class DecisionCompiler:
                 and self.manifest.get("isolated_levels", False)
                 and spec.get("isolated", True)
             )
-            if self.protocol == "thisthat_slot_v1":
+            if packed and isolated:
+                raise ValueError(
+                    "independent=false cannot pack isolated Score levels; "
+                    'send "isolated": false or score the question independently'
+                )
+            if self.protocol == "thisthat_slot_v1" or packed:
                 rows = []
+                blocks.append((instructions, options))
             elif isolated:
                 rows = [
                     self._row(
@@ -472,6 +534,14 @@ class DecisionCompiler:
             prepared.append((identifier, kind, keys, descriptions, isolated, rows))
         if candidate_count > 256:
             raise ValueError("System One exceeds 256 candidates")
+        if packed:
+            ids, slots = self._packed_row(base, blocks)
+            prepared = [
+                (identifier, kind, keys, descriptions, False, [(ids, [slot], len(o))])
+                for (identifier, kind, keys, descriptions, _, _), (_, o), slot in zip(
+                    prepared, blocks, slots
+                )
+            ]
         if self.protocol == "thisthat_slot_v1":
             requested = [self._question(spec) for spec in payload.questions.values()]
             ids, slots = packed_slots(
@@ -548,6 +618,12 @@ class DecisionService:
     async def _encode(self, ids, positions):
         request_id = f"decision-{uuid.uuid4().hex}"
         complete = False
+        # A row read only at its final token asks for that one LAST-pooled
+        # state. A packed Decider row reads a slot per question, so it needs the
+        # token states, and it skips cache reads: a hit past the first slot
+        # would drop a state it reads.
+        last = self.compiler.last_position and positions == [len(ids) - 1]
+        skip = not self.read_prefix_cache or (self.compiler.last_position and not last)
         async with self.semaphore:
             try:
                 final = None
@@ -559,11 +635,9 @@ class DecisionService:
                 async for output in self.engine_client.encode(
                     prompt={"prompt_token_ids": ids},
                     pooling_params=PoolingParams(
-                        task=(
-                            "embed" if self.compiler.last_position else "token_embed"
-                        ),
+                        task="embed" if last else "token_embed",
                         use_activation=False,
-                        skip_reading_prefix_cache=not self.read_prefix_cache,
+                        skip_reading_prefix_cache=skip,
                     ),
                     request_id=request_id,
                 ):
@@ -572,10 +646,10 @@ class DecisionService:
                     raise RuntimeError("vLLM did not return expected decision tokens")
                 width = self.compiler.manifest["hidden_size"]
                 hidden = torch.as_tensor(final.outputs.data)
-                if self.compiler.last_position:
+                if last:
                     # LAST pooling already returns the row's final state, so a
                     # cache hit cannot shift the readout position.
-                    if positions != [len(ids) - 1] or hidden.numel() != width:
+                    if hidden.numel() != width:
                         raise RuntimeError("vLLM returned incomplete decision states")
                     hidden = hidden.reshape(1, width)
                 else:
@@ -583,7 +657,7 @@ class DecisionService:
                         raise RuntimeError("vLLM returned incomplete decision states")
                     # A prefix-cache hit leaves out the cached states.
                     offset = len(ids) - hidden.shape[0]
-                    limit = min(positions) if self.read_prefix_cache else 0
+                    limit = 0 if skip else min(positions)
                     if not 0 <= offset <= limit:
                         raise RuntimeError("vLLM returned incomplete decision states")
                     # Advanced indexing owns its storage; the completed task must

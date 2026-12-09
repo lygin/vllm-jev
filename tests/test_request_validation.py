@@ -160,3 +160,40 @@ def test_rsijev_malformed_role_returns_422(endpoint, role):
         "/v1/systemone", json=payload(state=[{"role": role, "content": "hello"}])
     )
     assert response.status_code == 422
+
+
+def test_independent_defaults_to_true(endpoint):
+    service = RecordingService()
+    client = client_for(endpoint, "vllm_decision_service", service)
+    assert client.post("/v1/systemone", json=payload()).status_code == 200
+    assert service.calls[0].independent is True
+
+
+def test_decider_receives_independent_false(endpoint):
+    service = RecordingService()
+    client = client_for(endpoint, "vllm_decision_service", service)
+    response = client.post("/v1/systemone", json=payload(independent=False))
+    assert response.status_code == 200
+    assert service.calls[0].independent is False
+
+
+@pytest.mark.parametrize("value", ["false", 0, None])
+def test_independent_must_be_a_boolean(endpoint, value):
+    service = RecordingService()
+    client = client_for(endpoint, "vllm_decision_service", service)
+    response = client.post("/v1/systemone", json=payload(independent=value))
+    assert response.status_code == 422
+    assert not service.calls
+
+
+@pytest.mark.parametrize(
+    "backend",
+    ["vllm_rsijev_service", "vllm_clef_service", "vllm_d3_service", "vllm_jev_service"],
+)
+def test_other_backends_refuse_independent_false(endpoint, backend):
+    service = RecordingService()
+    client = client_for(endpoint, backend, service)
+    response = client.post("/v1/systemone", json=payload(independent=False))
+    assert response.status_code == 422
+    assert "supported only by decider" in response.json()["detail"]
+    assert not service.calls

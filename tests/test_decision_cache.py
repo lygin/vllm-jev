@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.nn.functional as F
 from safetensors.torch import save_file
 
 from vllm_jev.decision import DecisionService
@@ -251,3 +252,122 @@ def test_token_cache_hit_must_leave_the_readout_token(tmp_path, monkeypatch):
     decision.read_prefix_cache = True
     with pytest.raises(RuntimeError, match="incomplete decision states"):
         ask(decision)
+
+
+def ask_with(decision, questions=QUESTIONS, **fields):
+    payload = SimpleNamespace(model=None, state=STATE, questions=questions, **fields)
+    return asyncio.run(decision.systemone(payload))
+
+
+PACKED = (
+    f"Context:\n{STATE}"
+    "\n\nQuestion 1: Which team handles this?\nOptions:"
+    "\n(A) ship: Shipping\n(B) after: Returns\n(C) other: Other\nAnswer 1: ("
+    "\n\nQuestion 2: Is the customer upset?\nOptions:\n(A) no\n(B) yes\nAnswer 2: ("
+    "\n\nQuestion 3: How severe is it?\nOptions:"
+    "\n(A) 0: low\n(B) 1: medium\n(C) 2: high\nAnswer 3: ("
+)
+
+
+def text_of(decision, ids):
+    return "".join(decision.compiler.tokenizer.convert_ids_to_tokens(ids))
+
+
+def test_independent_true_is_the_default(tmp_path, monkeypatch):
+    monkeypatch.delenv("VLLM_JEV_DECIDER_PREFIX_CACHE", raising=False)
+    default_engine, explicit_engine = Engine(cached=32), Engine(cached=32)
+    default = ask_with(service(tmp_path, default_engine))
+    explicit = ask_with(service(tmp_path, explicit_engine), independent=True)
+    assert default["answers"] == explicit["answers"]
+    assert default["usage"] == explicit["usage"]
+    assert default["internal_usage"] == explicit["internal_usage"]
+    assert default["metadata"]["cached_tokens"] == explicit["metadata"]["cached_tokens"]
+    for engine in (default_engine, explicit_engine):
+        assert [p.task for p in engine.requests] == ["embed"] * 3
+        assert [p.skip_reading_prefix_cache for p in engine.requests] == [False] * 3
+
+
+def test_packed_decider_reads_every_slot_of_one_row(tmp_path, monkeypatch):
+    monkeypatch.delenv("VLLM_JEV_DECIDER_PREFIX_CACHE", raising=False)
+    engine = Engine(cached=32)
+    decision = service(tmp_path, engine)
+    seen = []
+    original = engine.encode
+
+    def record(prompt, pooling_params, request_id):
+        seen.append(prompt["prompt_token_ids"])
+        return original(prompt, pooling_params, request_id)
+
+    engine.encode = record
+    result = ask_with(decision, independent=False)
+
+    # One row, read at every question's slot; cache reads are skipped so no
+    # cached block can swallow an early slot.
+    assert len(seen) == 1
+    assert text_of(decision, seen[0]) == PACKED
+    assert [p.task for p in engine.requests] == ["token_embed"]
+    assert [p.skip_reading_prefix_cache for p in engine.requests] == [True]
+    assert result["usage"]["input_tokens"] == len(seen[0])
+    assert result["internal_usage"]["compute_tokens"] == len(seen[0])
+    assert result["metadata"]["cached_tokens"] == 0
+
+    # Each answer is the head over its own slot's state.
+    ids = seen[0]
+    slots = [i for i in range(len(ids)) if PACKED[: i + 1].endswith(": (")]
+    assert len(slots) == 3
+    weight = decision.head["weight"]
+    for slot, (name, kind, count) in zip(
+        slots, [("intent", "choice", 3), ("upset", "noul", 2), ("severity", "score", 3)]
+    ):
+        state = torch.randn(
+            HIDDEN, generator=torch.Generator().manual_seed(ids[slot] * 7919 + slot)
+        )
+        temperature = 0.5 if kind == "noul" else 1.0
+        p = torch.softmax(F.linear(state, weight[:count]) / temperature, -1).tolist()
+        answer = result["answers"][name]
+        if kind == "noul":
+            assert answer["noul"] == pytest.approx(p[1])
+        else:
+            assert list(answer["probabilities"].values()) == pytest.approx(p)
+
+
+def test_packed_single_question_keeps_the_independent_read(tmp_path, monkeypatch):
+    monkeypatch.delenv("VLLM_JEV_DECIDER_PREFIX_CACHE", raising=False)
+    one = {"upset": QUESTIONS["upset"]}
+    independent_engine, packed_engine = Engine(cached=32), Engine(cached=32)
+    independent = ask_with(service(tmp_path, independent_engine), one)
+    packed = ask_with(service(tmp_path, packed_engine), one, independent=False)
+    assert packed["answers"] == independent["answers"]
+    assert [p.task for p in packed_engine.requests] == ["embed"]
+    assert [p.skip_reading_prefix_cache for p in packed_engine.requests] == [False]
+
+
+def test_packed_refuses_isolated_score_levels(tmp_path):
+    decision = service(tmp_path, Engine(cached=0))
+    decision.compiler.manifest["isolated_levels"] = True
+    with pytest.raises(ValueError, match="isolated Score levels"):
+        ask_with(decision, independent=False)
+    questions = {
+        **QUESTIONS,
+        "severity": {**QUESTIONS["severity"], "isolated": False},
+    }
+    assert ask_with(decision, questions, independent=False)["answers"].keys() == (
+        QUESTIONS.keys()
+    )
+
+
+def test_packing_needs_a_decider_protocol(tmp_path):
+    decision = service(tmp_path, Engine(cached=0), protocol="jevk5_letters_v1")
+    with pytest.raises(ValueError, match="requires a Decider checkpoint"):
+        ask_with(decision, independent=False)
+
+
+def test_this_that_is_packed_either_way(tmp_path):
+    default_engine, packed_engine = Engine(cached=0), Engine(cached=0)
+    default = ask_with(service(tmp_path, default_engine, protocol="thisthat_slot_v1"))
+    packed = ask_with(
+        service(tmp_path, packed_engine, protocol="thisthat_slot_v1"),
+        independent=False,
+    )
+    assert default["answers"] == packed["answers"]
+    assert [p.task for p in packed_engine.requests] == ["token_embed"]
