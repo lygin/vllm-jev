@@ -162,8 +162,15 @@ def _pairs(source: Path) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
     return pairs
 
 
-def _index(path: Path) -> dict:
-    index = json.loads((path / "model.safetensors.index.json").read_text())
+def _index(path: Path, *, allow_single_file: bool = False) -> dict:
+    index_file = path / "model.safetensors.index.json"
+    if allow_single_file and not index_file.is_file():
+        with safe_open(
+            path / "model.safetensors", framework="pt", device="cpu"
+        ) as file:
+            index = {"weight_map": dict.fromkeys(file.keys(), "model.safetensors")}
+    else:
+        index = json.loads(index_file.read_text())
     weights = index.get("weight_map")
     if (
         not isinstance(weights, dict)
@@ -204,51 +211,9 @@ def _readout(source: Path, hidden_size: int) -> torch.Tensor:
     return weight
 
 
-def export_imajev(
-    base: Path, source: Path, output: Path, model_id: str = "imajev"
-) -> dict:
-    base, source, output = base.resolve(), source.resolve(), output.resolve()
-    if output.exists() and any(output.iterdir()):
-        raise FileExistsError(output)
-    for name, digest in RELEASE_HASHES.get(model_id, {}).items():
-        if not (source / name).is_file() or sha256(source / name) != digest:
-            raise ValueError(f"imajev release checksum mismatch: {name}")
-    missing = sorted(name for name in RELEASE_FILES if not (source / name).is_file())
-    if missing:
-        raise ValueError(f"imajev release is missing {', '.join(missing)}")
-    binding = json.loads((source / "decision_readout.json").read_text())
-    if binding.get("prompt_layout", "standard") != "standard":
-        raise ValueError("imajev serving supports the standard prompt layout")
-    if binding.get("version") != 1 or set(binding) - {
-        "version",
-        "codes",
-        "prompt_layout",
-    }:
-        raise ValueError("unsupported imajev decision_readout.json")
-    calibrations = [name for name in CALIBRATION_FILES if (source / name).is_file()]
-    for name in calibrations:
-        try:
-            Calibration.load(source / name)
-        except (ValueError, TypeError, KeyError) as error:
-            raise ValueError(f"invalid imajev {name}: {error}") from error
+def _merge_weights(base: Path, source: Path, output: Path, weights: dict) -> dict:
     scale = _adapter(source)
     repository, revision = foundation(source)
-
-    config = json.loads((base / "config.json").read_text())
-    text = config.get("text_config", {})
-    if (
-        config.get("model_type") != "qwen3_5"
-        or text.get("model_type") != "qwen3_5_text"
-        or config.get("architectures") != ["Qwen3_5ForConditionalGeneration"]
-    ):
-        raise ValueError("imajev serving supports dense Qwen3.5 vision-language bases")
-    hidden_size = text.get("hidden_size")
-    if type(hidden_size) is not int or hidden_size <= 0:
-        raise ValueError("invalid imajev hidden size")
-    readout = _readout(source, hidden_size)
-
-    index = _index(base)
-    weights = index["weight_map"]
     pairs = _pairs(source)
     absent = sorted(set(pairs) - set(weights))
     if absent:
@@ -277,6 +242,72 @@ def export_imajev(
             str(output / shard),
             metadata={"format": "pt"},
         )
+    return {
+        "foundation_repository": repository,
+        "foundation_revision": revision,
+        "lora_rank": json.loads((source / "adapter_config.json").read_text())["r"],
+        "lora_scale": scale,
+        "lora_merge": "fp32_delta_then_source_dtype",
+    }
+
+
+def export_imajev(
+    base: Path,
+    source: Path,
+    output: Path,
+    model_id: str = "imajev",
+    *,
+    merged: bool = False,
+) -> dict:
+    """Export the decision checkpoint, optionally using already merged model weights."""
+    base, source, output = base.resolve(), source.resolve(), output.resolve()
+    if output.exists() and any(output.iterdir()):
+        raise FileExistsError(output)
+    if not merged:
+        for name, digest in RELEASE_HASHES.get(model_id, {}).items():
+            if not (source / name).is_file() or sha256(source / name) != digest:
+                raise ValueError(f"imajev release checksum mismatch: {name}")
+    required = {"decision_readout.json", READOUT_FILE} if merged else RELEASE_FILES
+    missing = sorted(name for name in required if not (source / name).is_file())
+    if missing:
+        raise ValueError(f"imajev release is missing {', '.join(missing)}")
+    binding = json.loads((source / "decision_readout.json").read_text())
+    if binding.get("prompt_layout", "standard") != "standard":
+        raise ValueError("imajev serving supports the standard prompt layout")
+    if binding.get("version") != 1 or set(binding) - {
+        "version",
+        "codes",
+        "prompt_layout",
+    }:
+        raise ValueError("unsupported imajev decision_readout.json")
+    calibrations = [name for name in CALIBRATION_FILES if (source / name).is_file()]
+    for name in calibrations:
+        try:
+            Calibration.load(source / name)
+        except (ValueError, TypeError, KeyError) as error:
+            raise ValueError(f"invalid imajev {name}: {error}") from error
+    config = json.loads((base / "config.json").read_text())
+    text = config.get("text_config", {})
+    if (
+        config.get("model_type") != "qwen3_5"
+        or text.get("model_type") != "qwen3_5_text"
+        or config.get("architectures") != ["Qwen3_5ForConditionalGeneration"]
+    ):
+        raise ValueError("imajev serving supports dense Qwen3.5 vision-language bases")
+    hidden_size = text.get("hidden_size")
+    if type(hidden_size) is not int or hidden_size <= 0:
+        raise ValueError("invalid imajev hidden size")
+    readout = _readout(source, hidden_size)
+
+    index = _index(base, allow_single_file=merged)
+    weights = index["weight_map"]
+    if merged:
+        output.mkdir(parents=True, exist_ok=True)
+        for shard in sorted(set(weights.values())):
+            _link(base / shard, output / shard)
+        lora_metadata = {"lora_merge": "premerged"}
+    else:
+        lora_metadata = _merge_weights(base, source, output, weights)
     (output / "model.safetensors.index.json").write_text(
         json.dumps(index, indent=2) + "\n"
     )
@@ -307,8 +338,6 @@ def export_imajev(
         "prompt_protocol": PROTOCOL,
         "source_repository": model_id,
         "source_checkpoint": str(source),
-        "foundation_repository": repository,
-        "foundation_revision": revision,
         "hidden_size": hidden_size,
         "readout_rows": readout.shape[0],
         "codes": [code for code, _ in codes],
@@ -320,9 +349,7 @@ def export_imajev(
         "max_length": None,
         "default_max_length": SERVE_MAX_LENGTH,
         "calibrations": calibrations,
-        "lora_rank": json.loads((source / "adapter_config.json").read_text())["r"],
-        "lora_scale": scale,
-        "lora_merge": "fp32_delta_then_source_dtype",
+        **lora_metadata,
         "files": {
             item.name: sha256(item) for item in output.iterdir() if item.is_file()
         },

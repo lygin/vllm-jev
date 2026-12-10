@@ -28,11 +28,10 @@ PPLX_PROTOCOL = "pplx_joint_readout_v4"
 PPLX_FILE = "joint_config.json"
 D3_PROTOCOLS = (D3_PROTOCOL, PPLX_PROTOCOL)
 IMAJEV_PROTOCOL = "imajev_readout_v1"
-IMAJEV_FILES = {
+IMAJEV_READOUT_FILES = {"decision_readout.json", "decision_readout.safetensors"}
+IMAJEV_FILES = IMAJEV_READOUT_FILES | {
     "adapter_config.json",
     "adapter_model.safetensors",
-    "decision_readout.json",
-    "decision_readout.safetensors",
 }
 DECISION_PROTOCOLS = (
     "kev_pointer_v1",
@@ -146,15 +145,27 @@ LOCAL_PROTOCOLS = (
 )
 
 
+def _is_merged_imajev(files: set[str]) -> bool:
+    return (
+        IMAJEV_READOUT_FILES <= files
+        and "config.json" in files
+        and bool({"model.safetensors", "model.safetensors.index.json"} & files)
+    )
+
+
 def local_checkpoint(source: Path, workspace: Path) -> Path:
     """Key a local release's prepared checkpoint by a fingerprint of its files."""
     digest = hashlib.sha256()
-    for file in sorted(source.resolve().iterdir()):
-        if not file.is_file():
-            continue
-        digest.update(f"{file.name}\0{file.stat().st_size}\0".encode())
+    files = sorted(file for file in source.resolve().iterdir() if file.is_file())
+    merged_imajev = _is_merged_imajev({file.name for file in files})
+    for file in files:
+        stat = file.stat()
+        digest.update(f"{file.name}\0{stat.st_size}\0".encode())
         if file.suffix != ".safetensors":
             digest.update(sha256(file).encode())
+        elif merged_imajev:
+            # Large shards can be replaced with another file of the same size.
+            digest.update(f"{stat.st_dev}:{stat.st_ino}:{stat.st_mtime_ns}\0".encode())
     return workspace.resolve() / "checkpoint" / "local" / digest.hexdigest()[:16]
 
 
@@ -170,9 +181,10 @@ def prepare_local(source: Path, workspace: Path, protocol: str = "auto") -> Path
 
     source = source.resolve()
     files = {file.name for file in source.iterdir() if file.is_file()}
+    merged_imajev = _is_merged_imajev(files)
     if D3_FILES <= files:
         selected = PPLX_PROTOCOL if PPLX_FILE in files else D3_PROTOCOL
-    elif IMAJEV_FILES <= files:
+    elif merged_imajev or IMAJEV_FILES <= files:
         selected = IMAJEV_PROTOCOL
     elif "jevk5_config.json" in files:
         selected = "jevk5_letters_v1"
@@ -210,7 +222,11 @@ def prepare_local(source: Path, workspace: Path, protocol: str = "auto") -> Path
             source, output, model_id
         ),
         IMAJEV_PROTOCOL: lambda source, output, model_id, _: export_imajev(
-            _imajev_base(source), source, output, model_id
+            source if merged_imajev else _imajev_base(source),
+            source,
+            output,
+            model_id,
+            merged=merged_imajev,
         ),
     }[selected]
     name = (

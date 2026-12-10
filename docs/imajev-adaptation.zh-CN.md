@@ -60,7 +60,12 @@ VLLM_JEV_IMAJEV_CALIBRATION=modality vllm-jev serve mohit67890/imajev-4b
 
 # 本地已有 release（仍会按 adapter_config.json 下载/复用固定版本的底座）
 vllm-jev serve /path/to/imajev-4b --workspace /同一文件系统/.vllm-jev
+
+# 本地已有合并 LoRA 后保存的完整模型
+vllm-jev serve /path/to/merged-imajev
 ```
+
+合并后的目录需要包含标准 Hugging Face Qwen3.5 视觉语言模型的配置、权重、tokenizer 和图片预处理配置，以及同一 imajev release 的 `decision_readout.json` 和 `decision_readout.safetensors`。权重可以是单个 `model.safetensors`，也可以是带索引的分片。保留 `calibration*.json` 可使用发布版校准。首次启动会在 workspace 生成对应的服务 checkpoint，直接复用本地权重，无需下载或再次合并。
 
 请求示例见 [guide.md 的 imajev 一节](guide.md#imajev)。官方 multipart 上传图片的方式不支持，请用 data URL。
 

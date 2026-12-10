@@ -961,12 +961,14 @@ def test_hub_release_downloads_the_adapter_and_its_base(
             )
 
 
-def serve(monkeypatch, *arguments):
+def serve(monkeypatch, *arguments, prepare=None):
     from vllm_jev import cli
 
     calls = {}
     monkeypatch.delenv("VLLM_USE_V2_MODEL_RUNNER", raising=False)
-    monkeypatch.setattr(cli.subprocess, "run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        cli.subprocess, "run", prepare or (lambda *args, **kwargs: None)
+    )
     monkeypatch.setattr(
         cli.os,
         "execvpe",
@@ -976,6 +978,70 @@ def serve(monkeypatch, *arguments):
     monkeypatch.setattr(cli.sys, "argv", ["vllm-jev", "serve", *arguments])
     cli.main()
     return calls
+
+
+@pytest.mark.parametrize("single_file", [True, False])
+def test_cli_serves_premerged_imajev_offline(
+    tmp_path, monkeypatch, fake_tokenizer, single_file
+):
+    from vllm_jev import native_models
+
+    source = make_base(tmp_path / "merged")
+    make_release(source)
+    if single_file:
+        (source / "adapter_config.json").unlink()
+        (source / "adapter_model.safetensors").unlink()
+        tensors = {}
+        for shard in source.glob("model-*.safetensors"):
+            tensors.update(load_file(shard))
+            shard.unlink()
+        (source / "model.safetensors.index.json").unlink()
+        weight_file = source / "model.safetensors"
+        save_file(tensors, weight_file)
+    else:
+        weight_file = source / "model-00001-of-00002.safetensors"
+
+    workspace = tmp_path / "workspace"
+    expected = native_models.local_checkpoint(source, workspace)
+
+    def run_prepare(*args, **kwargs):
+        command = args[0]
+        assert command[1:4] == ["-m", "vllm_jev.native_models", str(source)]
+        native_models.prepare_local(source, workspace, command[-1])
+
+    def unexpected_download(**kwargs):
+        pytest.fail(f"premerged weights must be loaded locally: {kwargs}")
+
+    monkeypatch.setattr(native_models, "snapshot_download", unexpected_download)
+    protocol_args = [] if single_file else ["--protocol", imajev.PROTOCOL]
+    argv = serve(
+        monkeypatch,
+        str(source),
+        "--workspace",
+        str(workspace),
+        *protocol_args,
+        prepare=run_prepare,
+    )["argv"]
+
+    assert str(expected) in argv and "--pooler-config" in argv
+    manifest = json.loads((expected / imajev.MANIFEST_FILE).read_text())
+    assert manifest["lora_merge"] == "premerged"
+    assert manifest["calibrations"] == ["calibration.json"]
+    assert (expected / weight_file.name).read_bytes() == weight_file.read_bytes()
+    assert not (source / imajev.MANIFEST_FILE).exists()
+    assert native_models.prepare_local(source, workspace) == expected
+
+    tensors = {
+        name: torch.zeros_like(weight)
+        for name, weight in load_file(weight_file).items()
+    }
+    replacement = tmp_path / weight_file.name
+    save_file(tensors, replacement)
+    assert replacement.stat().st_size == weight_file.stat().st_size
+    replacement.replace(weight_file)
+    refreshed = native_models.prepare_local(source, workspace)
+    assert refreshed != expected
+    assert (refreshed / weight_file.name).read_bytes() == weight_file.read_bytes()
 
 
 def test_cli_serves_imajev_with_causal_last_state_pooling(
