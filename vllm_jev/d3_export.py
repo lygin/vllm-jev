@@ -16,7 +16,7 @@ from pathlib import Path
 import torch
 from safetensors import safe_open
 
-from . import D3_QWEN35_ARCHITECTURE
+from . import D3_PREFIX_ARCHITECTURE, D3_QWEN35_ARCHITECTURE
 from .checkpoint import sha256, verify_files
 from .d3 import (
     FORMAT_ID,
@@ -76,8 +76,14 @@ SOURCE_FILES = [
     READOUT_FILE,
     *COPIED_FILES,
 ]
-ATTENTION_MODES = ("causal", "noncausal_full_attention")
+ATTENTION_MODES = ("causal", "noncausal_full_attention", "prefix_bidir")
 MAX_IMAGES = 8
+
+
+def _architecture(mode: str) -> str:
+    # Both bidirectional modes use encoder scheduling. A distinct architecture
+    # keeps older plugins from silently running an unrestricted attention mask.
+    return D3_PREFIX_ARCHITECTURE if mode == "prefix_bidir" else D3_QWEN35_ARCHITECTURE
 
 
 def _link(source: Path, target: Path) -> None:
@@ -188,7 +194,8 @@ def export_d3(source: Path, output: Path, model_id: str = "d3") -> dict:
             shutil.copy2(source / name, output / name)
     # vLLM reads the top-level flag for scheduling, the text one for its layers.
     causal = decision["attention_mode"] == "causal"
-    config["architectures"] = [D3_QWEN35_ARCHITECTURE]
+    architecture = _architecture(decision["attention_mode"])
+    config["architectures"] = [architecture]
     config["is_causal"] = causal
     config["text_config"] = {**text, "is_causal": causal}
     (output / "config.json").write_text(json.dumps(config, indent=2) + "\n")
@@ -213,7 +220,7 @@ def export_d3(source: Path, output: Path, model_id: str = "d3") -> dict:
 
     manifest = {
         "format": FORMAT,
-        "architecture": D3_QWEN35_ARCHITECTURE,
+        "architecture": architecture,
         "prompt_protocol": PROTOCOL,
         "source_repository": model_id,
         "source_checkpoint": str(source),
@@ -248,7 +255,8 @@ def verify_d3(path: Path, *, full: bool = True) -> dict:
     manifest = json.loads((path / MANIFEST_FILE).read_text())
     if (
         manifest.get("format") != FORMAT
-        or manifest.get("architecture") != D3_QWEN35_ARCHITECTURE
+        or manifest.get("architecture")
+        != _architecture(manifest.get("attention_mode", ""))
         or manifest.get("prompt_protocol") not in (PROTOCOL, PPLX_PROTOCOL)
         or manifest.get("attention_mode") not in ATTENTION_MODES
         or manifest.get("readout_dtype") not in ("float32", "bfloat16")

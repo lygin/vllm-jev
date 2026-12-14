@@ -20,6 +20,7 @@ JEVANY_POINTER_QWEN35_MOE_ARCHITECTURE = (
 JEVANY_POINTER_QWEN3_VL_MOE_ARCHITECTURE = (
     "VllmJevAnyPointerQwen3VLMoeForTokenEmbedding"
 )
+D3_PREFIX_ARCHITECTURE = "VllmD3PrefixQwen35ForEmbedding"
 D3_QWEN35_ARCHITECTURE = "VllmD3Qwen35ForEmbedding"
 IMAJEV_QWEN35_ARCHITECTURE = "VllmImajevQwen35ForEmbedding"
 
@@ -47,6 +48,7 @@ def register() -> None:
         JEVANY_POINTER_QWEN35_MOE_ARCHITECTURE,
         JEVANY_POINTER_QWEN3_VL_MOE_ARCHITECTURE,
         D3_QWEN35_ARCHITECTURE,
+        D3_PREFIX_ARCHITECTURE,
         IMAJEV_QWEN35_ARCHITECTURE,
     ):
         ModelRegistry.register_model(architecture, f"vllm_jev.model:{architecture}")

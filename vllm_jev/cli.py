@@ -400,7 +400,7 @@ def main() -> None:
             ]
         )
     if is_d3:
-        from .d3 import SERVE_MAX_LENGTH, image_size
+        from .d3 import NATIVE_ORDER, SERVE_MAX_LENGTH, context_order, image_size
         from .pplx import PROTOCOL as PPLX_PROTOCOL
         from .pplx import check_template
 
@@ -421,6 +421,10 @@ def main() -> None:
         )
         align = defaults.index("--mamba-cache-mode")
         del defaults[align : align + 2]
+        if d3["attention_mode"] == "prefix_bidir":
+            if context_order(template) != NATIVE_ORDER:
+                parser.error("d3 prefix_bidir requires the native context order")
+            defaults.append("--no-enable-chunked-prefill")
         if d3["attention_mode"] != "causal":
             # Model Runner V2 lacks Gated DeltaNet state handling once a hybrid
             # model has encoder-only layers; V1 serves both together.

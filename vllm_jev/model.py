@@ -6,6 +6,7 @@ import functools
 import torch
 import triton
 import triton.language as tl
+from vllm.forward_context import get_forward_context
 from vllm.model_executor.models.adapters import as_embedding_model, as_seq_cls_model
 from vllm.model_executor.models.interfaces import IsHybrid, SupportsMRoPE
 from vllm.model_executor.models.modernbert import ModernBertModel
@@ -21,6 +22,8 @@ from vllm.model_executor.models.qwen3_vl_moe import (
 from vllm.model_executor.models.utils import WeightsMapper
 from vllm.platforms import current_platform
 from vllm.v1.attention.backend import AttentionType
+
+from .d3_prefix import prefix_attention, prefix_batch
 
 # Kunlun replaces the GDN metadata builder globally; only its own Qwen3.5 layers
 # consume that metadata, so d3 must build on them there. Key on the active
@@ -196,6 +199,53 @@ class VllmD3Qwen35ForEmbedding(
                 raise RuntimeError(
                     f"d3 full-attention layers are not bidirectional: {causal[:3]}"
                 )
+
+
+class VllmD3PrefixQwen35ForEmbedding(VllmD3Qwen35ForEmbedding):
+    """D3 prefix_bidir with causal Gated DeltaNet and a bidirectional suffix."""
+
+    def __init__(self, *, vllm_config, prefix: str = ""):
+        config = vllm_config.model_config
+        if getattr(config.hf_text_config, "is_causal", True):
+            raise ValueError("d3 prefix_bidir requires encoder-only attention")
+        super().__init__(vllm_config=vllm_config, prefix=prefix)
+        # Keep the registered vLLM layers and their packed sequence metadata.
+        # Only replace the inner attention call on this model's language layers.
+        layers = [
+            module
+            for name, module in self.named_modules()
+            if name.endswith("self_attn.attn")
+        ]
+        if not layers:
+            raise RuntimeError("no Qwen3.5 full attention layers for d3 prefix_bidir")
+        self._d3_layer_name = layers[0].layer_name
+        for layer in layers:
+            layer.forward = functools.partial(
+                prefix_attention, layer.forward, layer.head_size
+            )
+
+    def forward(
+        self,
+        input_ids,
+        positions,
+        intermediate_tensors=None,
+        inputs_embeds=None,
+        *,
+        token_type_ids=None,
+        **kwargs,
+    ):
+        scope = contextlib.nullcontext()
+        if token_type_ids is not None:
+            metadata = get_forward_context().attn_metadata[self._d3_layer_name]
+            scope = prefix_batch(metadata.query_start_loc, token_type_ids)
+        with scope:
+            return super().forward(
+                input_ids=input_ids,
+                positions=positions,
+                intermediate_tensors=intermediate_tensors,
+                inputs_embeds=inputs_embeds,
+                **kwargs,
+            )
 
 
 class VllmImajevQwen35ForEmbedding(

@@ -22,7 +22,7 @@ import torch
 from PIL import Image
 from safetensors.torch import save_file
 
-from vllm_jev import D3_QWEN35_ARCHITECTURE, d3
+from vllm_jev import D3_PREFIX_ARCHITECTURE, D3_QWEN35_ARCHITECTURE, d3
 from vllm_jev import d3_export as dx
 from vllm_jev.decision_template import DecisionTemplate
 
@@ -388,6 +388,39 @@ def test_service_sends_collapsed_image_placeholders(tmp_path, monkeypatch):
     assert service.processor.image_processor.size == d3.IMAGE_SIZE
 
 
+def test_prefix_bidir_expands_image_pads_before_split(tmp_path, monkeypatch):
+    def tokenize(self, text, add_special_tokens, return_offsets_mapping):
+        assert not add_special_tokens and return_offsets_mapping
+        ids, offsets = [], []
+        for item in text:
+            # Simulate a BPE token containing the punctuation and blank line.
+            left, right = item.split("!\n\nQuestion:")
+            before = self.encode(left)
+            ids.append(before + [42] + self.encode("Question:" + right))
+            offsets.append(
+                [(0, len(left))] * len(before)
+                + [(len(left), len(left) + 3)]
+                + [(len(left) + 3, len(item))] * (len(ids[-1]) - len(before) - 1)
+            )
+        return {"input_ids": ids, "offset_mapping": offsets}
+
+    monkeypatch.setattr(FakeTokenizer, "__call__", tokenize)
+    service, engine = make_service(tmp_path, monkeypatch, attention_mode="prefix_bidir")
+    payload = request(
+        {"a": COLOR, "b": COLOR},
+        state="中文\n\nQuestion:\nsomething!",
+        images=[data_url(64, 96), data_url(320, 64)],
+    )
+    run(service, payload)
+    assert len(engine.requests) == 2
+    for prompt, params in engine.requests:
+        length = prompt["prompt_token_ids"].index(42) + 6 + 20 - 2
+        assert params.extra_kwargs == {"compressed_token_type_ids": length}
+    monkeypatch.setattr(d3, "context_order", lambda: d3.NATIVE_ORDER[::-1])
+    with pytest.raises(ValueError, match="native context order"):
+        service._compile(payload)
+
+
 def test_service_moves_blocks_for_context_order(tmp_path, monkeypatch):
     template = DecisionTemplate(
         {"context_order": ["criteria", "instructions", "state"]}
@@ -623,12 +656,13 @@ def test_local_release_is_prepared_once(tmp_path, fake_tokenizer):
         native_models.prepare_local(source, tmp_path / "workspace", "mica_labels_v1")
 
 
+@pytest.mark.parametrize("mode", ["noncausal_full_attention", "prefix_bidir"])
 def test_cli_serves_d3_with_whole_prompt_last_state_pooling(
-    tmp_path, monkeypatch, fake_tokenizer
+    tmp_path, monkeypatch, fake_tokenizer, mode
 ):
     from vllm_jev import cli, native_models
 
-    source = make_release(tmp_path / "release")
+    source = make_release(tmp_path / "release", attention=mode)
     output = native_models.prepare_local(source, tmp_path / "workspace")
     calls = {}
     monkeypatch.delenv("VLLM_USE_V2_MODEL_RUNNER", raising=False)
@@ -643,6 +677,13 @@ def test_cli_serves_d3_with_whole_prompt_last_state_pooling(
     cli.main()
     assert calls["env"]["VLLM_USE_V2_MODEL_RUNNER"] == "0"
     argv = calls["argv"]
+    if mode == "prefix_bidir":
+        assert "--enforce-eager" not in argv
+        assert "--no-enable-chunked-prefill" in argv
+        assert dx.verify_d3(output)["architecture"] == D3_PREFIX_ARCHITECTURE
+        _edit(output / "config.json", architectures=[D3_QWEN35_ARCHITECTURE])
+        with pytest.raises(ValueError, match="attention mode mismatch"):
+            dx.verify_d3(output, full=False)
     assert argv[argv.index("--max-model-len") + 1] == str(d3.SERVE_MAX_LENGTH + 1)
     assert (
         "--no-enable-prefix-caching" in argv and "--enable-prefix-caching" not in argv

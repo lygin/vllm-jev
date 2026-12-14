@@ -2,6 +2,29 @@
 
 本文简要说明 vllm-jev 如何适配 [Rover00/WeMM-JEV](https://huggingface.co/Rover00/WeMM-JEV)：它的结构有什么特殊之处、怎么在 vLLM 上实现、做了哪些验证，以及还有哪些限制。
 
+## WeMM-Decision-Lite 本地权重
+
+Linux GPU 环境使用 vLLM 0.29.0 和本仓插件。模型目录需包含原始 `decision_config.json`、`readout.safetensors`、主干权重及分词器和处理器文件。在已经装好仓库依赖的环境中，从仓库根目录执行
+
+```bash
+python -m pip install --no-deps -e .
+vllm-jev serve /home/lyginli/saved_model \
+  --workspace /home/lyginli/.vllm-jev \
+  --served-model-name WeMM-Decision-Lite --port 8000
+```
+
+服务启动后可通过原生 `/v1/systemone` 接口验证
+
+```bash
+curl -sS http://127.0.0.1:8000/v1/systemone \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"WeMM-Decision-Lite","state":"红灯亮了。","questions":{"q":{"type":"choice","instructions":"应该怎么做？","criteria":{"停车":null,"通行":null}}}}'
+```
+
+这份 Qwen3.5-4B 权重使用 `prefix_bidir`。插件按完整模板的分词偏移计算 State 结束位置，跨过边界的 token 归入问题，并计入图片展开的 token。vLLM V1 通过 `compressed_token_type_ids` 传递每个请求的边界。全注意力层中，State 内部双向可见，问题可读整个序列。Gated DeltaNet 层维持因果计算。最后一位隐藏状态交给 FP32 读出层评分。
+
+本路径支持文本和顶层 `images`，只使用原生模板顺序。每题独立预填充，支持混批，暂未跨题复用 State。CLI 保留 V1 runner，禁用分块预填充和前缀缓存。默认由 vLLM 选择执行模式。若编译或 CUDA Graph 捕获失败，可在启动命令末尾追加 `--enforce-eager` 回退。无需安装 `vllm_srun`。
+
 ## 1. 模型特点
 
 WeMM-JEV 是基于 Qwen3.8-27B 的多模态决策模型，官方格式为 `d3-code-readout-v1`：

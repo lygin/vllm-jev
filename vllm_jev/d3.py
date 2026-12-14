@@ -6,6 +6,8 @@ where the answer would start. vLLM returns the final state of the last
 position, and the released 255-way readout scores the codes there in FP32.
 A ``noncausal_full_attention`` checkpoint reads the whole prompt in its
 full-attention layers while its Gated DeltaNet layers stay causal.
+For ``prefix_bidir``, only the question can see the whole prompt. The state
+is bidirectional within its own span.
 
 The prompt, answer codes, image budget and answers follow the release's
 ``d3_format.py``, ``d3_runtime.py`` and ``inference`` package; those files are
@@ -22,7 +24,7 @@ import string
 import time
 import uuid
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import torch
@@ -131,6 +133,7 @@ class Question:
     rendered: dict
     keys: list[str]
     descriptions: list
+    state_length: int | None = None
 
 
 def option_texts(question: dict) -> tuple[list[str], list[str]]:
@@ -203,8 +206,9 @@ def normalize_question(question) -> Question:
     raise ValueError(f"unsupported question type {kind!r} (choice, noul or score)")
 
 
-def context_order() -> tuple[str, ...]:
-    template = current_template()
+def context_order(template=None) -> tuple[str, ...]:
+    if template is None:
+        template = current_template()
     if template.context_order is not None:
         return template.context_order
     if template.instructions_first:
@@ -415,6 +419,22 @@ def image_size(manifest: dict) -> dict:
     return {**IMAGE_SIZE, "longest_edge": longest}
 
 
+def _state_length(text, state, offsets, counts):
+    """Count whole tokens before the blank line separating State and Question."""
+    shown = EMPTY_STATE if state is None or state == "" else describe(state)
+    block = "State:\n" + shown
+    start = text.find(block + "\n\nQuestion:")
+    if start < 0:
+        raise ValueError("d3 prefix_bidir requires the native State/Question layout")
+    end = start + len(block)
+    # A BPE token spanning the boundary belongs to the question. Image pads
+    # occur before State and each expands to the processor's patch count.
+    for index, (_, stop) in enumerate(offsets):
+        if stop > end:
+            return index + sum(counts) - len(counts)
+    raise ValueError("missing d3 question tokens")
+
+
 class D3Service:
     # Names the model family in errors.
     label = "d3"
@@ -499,6 +519,9 @@ class D3Service:
     def _compile(self, payload):
         images, counts = self._inputs(payload)
         order = context_order()
+        prefix = self.manifest.get("attention_mode") == "prefix_bidir"
+        if prefix and order != NATIVE_ORDER:
+            raise ValueError("d3 prefix_bidir requires the native context order")
         invalid, rendered = {}, []
         for key, question in payload.questions.items():
             if not isinstance(key, str) or not key:
@@ -527,17 +550,20 @@ class D3Service:
                 "invalid questions: "
                 + "; ".join(f"{key}: {reason}" for key, reason in invalid.items())
             )
-        sequences = self.tokenizer(
-            [text for _, _, text in rendered], add_special_tokens=False
-        )["input_ids"]
-        return self._prompts(
-            [
-                (key, question, ids)
-                for (key, question, _), ids in zip(rendered, sequences)
-            ],
-            images,
-            counts,
+        encoded = self.tokenizer(
+            [text for _, _, text in rendered],
+            add_special_tokens=False,
+            **({"return_offsets_mapping": True} if prefix else {}),
         )
+        sequences = []
+        for i, (key, question, text) in enumerate(rendered):
+            if prefix:
+                length = _state_length(
+                    text, payload.state, encoded["offset_mapping"][i], counts
+                )
+                question = replace(question, state_length=length)
+            sequences.append((key, question, encoded["input_ids"][i]))
+        return self._prompts(sequences, images, counts)
 
     def _prompts(self, sequences, images, counts):
         """vLLM prompts for ``(key, question, token ids)``; overlong questions fail the request."""
@@ -572,7 +598,7 @@ class D3Service:
             )
         return compiled
 
-    async def _hidden(self, expected: list[int], prompt: dict):
+    async def _hidden(self, expected: list[int], prompt: dict, state_length=None):
         request_id = f"d3-{uuid.uuid4().hex}"
         complete = False
         async with self.semaphore:
@@ -580,7 +606,7 @@ class D3Service:
                 final = None
                 async for output in self.engine_client.encode(
                     prompt=prompt,
-                    pooling_params=_pooling_params(),
+                    pooling_params=_pooling_params(state_length),
                     request_id=request_id,
                 ):
                     final = output
@@ -608,7 +634,8 @@ class D3Service:
         started = time.perf_counter()
         compiled = await _compile_serialized(self.compile_lock, self._compile, payload)
         states = await _gather_cancel_on_error(
-            self._hidden(expected, prompt) for _, _, expected, prompt in compiled
+            self._hidden(expected, prompt, question.state_length)
+            for _, question, expected, prompt in compiled
         )
         answers = {}
         for (key, question, _, _), hidden in zip(compiled, states):
@@ -635,8 +662,12 @@ class D3Service:
         return answer(question, probabilities)
 
 
-def _pooling_params():
+def _pooling_params(state_length=None):
     from vllm import PoolingParams
 
     # The last position's final state, without the embedding normalization.
-    return PoolingParams(task="embed", use_activation=False)
+    extra = None
+    if state_length is not None:
+        # V1 expands this per-request split into packed token_type_ids.
+        extra = {"compressed_token_type_ids": state_length}
+    return PoolingParams(task="embed", use_activation=False, extra_kwargs=extra)
