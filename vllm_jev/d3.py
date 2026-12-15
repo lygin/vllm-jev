@@ -445,9 +445,10 @@ def _shared_prefill(manifest):
     """Whether this checkpoint can use the shared-state and single-text paths.
 
     Lite, Pro and Flash releases differ in their readout, tokenizer and chat
-    template files but share the same model structure. Gate on the attention
-    mode and protocol, not on those file hashes: the prompt wrapper and the
-    state boundary are checked against the loaded template and tokenizer.
+    template files and in their layer counts, but share the same architecture.
+    Gate on the attention mode and protocol, not on those file hashes: the
+    prompt wrapper and the state boundary are checked against the loaded
+    template and tokenizer.
     """
     return (
         manifest.get("attention_mode") == "prefix_bidir"

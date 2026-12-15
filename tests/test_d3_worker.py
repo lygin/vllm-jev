@@ -92,3 +92,50 @@ def test_whole_prompt_single_hopper_requirements_remain(tmp_path, monkeypatch):
     )
     with pytest.raises(ValueError, match="d3 prefix_bidir"):
         worker.load_model()
+
+
+def fake_model(gdn_layers, *, flash=True, **overrides):
+    values = dict(
+        gdn_prefill_backend="flashinfer",
+        conv_kernel_size=4,
+        conv1d=SimpleNamespace(bias=None),
+        activation="silu",
+        head_k_dim=128,
+        head_v_dim=128,
+        tp_size=1,
+    )
+    values.update(overrides)
+    layer = SimpleNamespace(**values)
+    return SimpleNamespace(
+        _d3_flash=object() if flash else None,
+        named_modules=lambda: [
+            (f"layers.{index}.linear_attn", layer) for index in range(gdn_layers)
+        ],
+    )
+
+
+def config_with_gdn_layers(count):
+    return SimpleNamespace(layer_types=["linear_attention"] * count)
+
+
+@pytest.mark.parametrize("count", [24, 48])
+def test_model_layers_accept_lite_and_pro_layouts(count):
+    # Lite has 24 GDN layers; Pro (Qwen3.8-27B) has 48 and 48 value heads.
+    layers = d3_worker._model_layers(fake_model(count), config_with_gdn_layers(count))
+    assert len(layers) == count
+
+
+def test_model_layers_report_the_actual_mismatch():
+    with pytest.raises(ValueError, match="found 48 GDN layers, config declares 24"):
+        d3_worker._model_layers(fake_model(48), config_with_gdn_layers(24))
+    with pytest.raises(ValueError, match="not using FA3"):
+        d3_worker._model_layers(fake_model(48, flash=False), config_with_gdn_layers(48))
+    with pytest.raises(ValueError, match="gdn_prefill_backend='fla'"):
+        d3_worker._model_layers(
+            fake_model(48, gdn_prefill_backend="fla"), config_with_gdn_layers(48)
+        )
+    with pytest.raises(ValueError, match="must not have a bias"):
+        d3_worker._model_layers(
+            fake_model(24, conv1d=SimpleNamespace(bias=object())),
+            config_with_gdn_layers(24),
+        )

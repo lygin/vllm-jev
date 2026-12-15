@@ -101,6 +101,31 @@ def test_fused_prep_and_stateless_output():
     assert (out[:20] == 42).all() and (out[20:] == 0).all()
 
 
+def test_pro_shape_falls_back_to_stock_gdn():
+    from vllm_jev.d3_single import SingleBatch
+
+    batch = SingleBatch(torch.tensor([0, 1, 2]), torch.tensor([0, 3]))
+
+    def shapes(width, heads):
+        layer = SimpleNamespace(
+            conv1d=SimpleNamespace(weight=torch.zeros(width, 1, 4)),
+            A_log=torch.zeros(heads),
+            dt_bias=torch.zeros(heads),
+        )
+        x = torch.zeros(3, width, dtype=torch.bfloat16)
+        gates = torch.zeros(3, heads, dtype=torch.bfloat16)
+        out = torch.zeros(3, heads, 128, dtype=torch.bfloat16)
+        return layer, x, gates, out
+
+    # Lite: 16 key heads and 32 value heads, so the fused kernel applies.
+    layer, x, gates, out = shapes(8192, 32)
+    assert batch.supports(layer, x, gates, gates, out)
+    # Pro: 16 key heads and 48 value heads. Do not run the 4B-only kernel;
+    # _core falls back to vLLM's original GDN implementation instead.
+    layer, x, gates, out = shapes(10240, 48)
+    assert not batch.supports(layer, x, gates, gates, out)
+
+
 def test_worker_routing():
     pytest.importorskip("vllm.v1.worker.gpu_worker")
     from vllm_jev.d3 import _pooling_params

@@ -229,9 +229,11 @@ the applicable answer codes.
 
 To test shared GPU prefill on one H20 with vLLM 0.29.0, add
 `--worker-cls vllm_jev.d3_worker.D3Worker` to the same serve command. The same
-option works for Pro and Flash checkpoints with the same model structure.
-This experimental worker requires V1, FA3 and FlashInfer GDN with whole
-prompts, 24 GDN layers, 128-wide heads and width-four convolutions.
+option works for Pro and Flash checkpoints with compatible GDN layouts,
+including Pro's 48 GDN layers and 48 value heads. This experimental worker
+requires V1, FA3 and FlashInfer GDN with whole prompts, 128-wide GDN heads and
+width-four convolutions. The GDN layer count is checked against the
+checkpoint's own `layer_types`, not hardcoded to Lite's 24 layers.
 Use piecewise CUDA graphs or eager execution. Keep prefix caching and chunked
 prefill disabled. Remove the worker option to return to separate GPU prompts.
 
@@ -250,7 +252,9 @@ is a single text question, `D3Worker` takes lengths directly from the V1 runner
 and uploads FA3 and GDN indices together. A fused Triton kernel computes the
 causal convolution, SiLU, Q/K normalization and gates. FlashInfer starts each
 row from zero and writes its outputs directly, without updating the recurrent
-cache. Other batches retain their existing execution paths.
+cache. Other batches retain their existing execution paths. The fused kernel
+targets the 4B GDN shape with 32 value heads; Pro's 48 value heads fall back
+to vLLM's GDN implementation for single-question batches.
 
 Set `VLLM_JEV_D3_SINGLE=0` and restart to disable just the single-question
 changes. For an A/B test keep the same worker, precision and graph settings.

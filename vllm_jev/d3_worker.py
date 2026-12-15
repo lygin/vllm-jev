@@ -64,6 +64,41 @@ def _core(layer, original, mixed_qkv, b, a, core_attn_out):
     batch.recurrent(chunk_gated_delta_rule, inputs, core_attn_out)
 
 
+def _model_layers(model, text_config):
+    """Check the loaded model against the GDN layout its config declares."""
+    layers = [m for name, m in model.named_modules() if name.endswith(".linear_attn")]
+    types = getattr(text_config, "layer_types", None)
+    declared = types.count("linear_attention") if types is not None else len(layers)
+    problems = []
+    if getattr(model, "_d3_flash", None) is None:
+        problems.append("full-attention layers are not using FA3")
+    if len(layers) != declared:
+        problems.append(f"found {len(layers)} GDN layers, config declares {declared}")
+    for name, expected in (
+        ("gdn_prefill_backend", "flashinfer"),
+        ("conv_kernel_size", 4),
+        ("activation", "silu"),
+        ("head_k_dim", 128),
+        ("head_v_dim", 128),
+        ("tp_size", 1),
+    ):
+        for index, layer in enumerate(layers):
+            actual = getattr(layer, name, None)
+            if actual != expected:
+                problems.append(
+                    f"GDN layer {index} has {name}={actual!r}, expected {expected!r}"
+                )
+                break
+    if any(layer.conv1d.bias is not None for layer in layers):
+        problems.append("GDN convolution must not have a bias")
+    if problems:
+        raise ValueError(
+            "D3Worker requires d3 prefix_bidir with FA3 and FlashInfer GDN: "
+            + "; ".join(problems)
+        )
+    return layers
+
+
 class D3Worker(Worker):
     """Install hooks on this worker's model only, before profiling and capture."""
 
@@ -72,8 +107,8 @@ class D3Worker(Worker):
         if config.compilation_config.cudagraph_mode.mixed_mode() == CUDAGraphMode.FULL:
             raise ValueError("D3Worker requires piecewise CUDA graphs or eager prefill")
         path = Path(config.model_config.model) / MANIFEST_FILE
-        # Lite, Pro and Flash exports have different files but the same
-        # structure; any d3 prefix_bidir checkpoint may use this worker.
+        # Lite, Pro and Flash exports have different files and sizes; any
+        # d3 prefix_bidir checkpoint with a compatible GDN layout may use it.
         if (
             not path.is_file()
             or not _shared_prefill(json.loads(path.read_text()))
@@ -90,27 +125,7 @@ class D3Worker(Worker):
         super().load_model(load_dummy_weights=load_dummy_weights)
         runner = self.model_runner
         model = runner.get_model()
-        layers = [
-            m for name, m in model.named_modules() if name.endswith(".linear_attn")
-        ]
-        if (
-            getattr(model, "_d3_flash", None) is None
-            or len(layers) != 24
-            or any(
-                layer.gdn_prefill_backend != "flashinfer"
-                or layer.conv_kernel_size != 4
-                or layer.conv1d.bias is not None
-                or layer.activation != "silu"
-                or layer.head_k_dim != 128
-                or layer.head_v_dim != 128
-                or layer.tp_size != 1
-                for layer in layers
-            )
-        ):
-            raise ValueError(
-                "D3Worker requires d3 prefix_bidir with 24 GDN layers, "
-                "FA3 and FlashInfer GDN"
-            )
+        layers = _model_layers(model, config.model_config.hf_text_config)
         runner._init_model_kwargs = partial(
             _model_kwargs, runner, runner._init_model_kwargs
         )
