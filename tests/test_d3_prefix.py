@@ -1,34 +1,12 @@
-"""CPU coverage for WeMM-Decision-Lite's full-attention layers."""
+"""WeMM-Decision-Lite attention, including vLLM's compiled prefill path."""
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-from vllm_jev.d3_prefix import batch_spans, prefix_attention, prefix_batch
-
-
-def test_packed_prefix_matches_dense_mask_and_isolates_requests():
-    gen = torch.Generator().manual_seed(17)
-    q, k, v = [torch.randn(12, heads * 8, generator=gen) for heads in (4, 2, 2)]
-    starts = torch.tensor([0, 5, 9, 12])
-    types = torch.tensor([0, 0, 1, 1, 1, 0, 0, 0, 1, 0, 0, 0])
-    mask = torch.zeros(12, 12, dtype=torch.bool)
-    for start, split, end in [(0, 2, 5), (5, 8, 9), (9, 12, 12)]:
-        mask[start:split, start:split] = True
-        mask[split:end, start:end] = True
-
-    def heads(x):
-        return x.reshape(12, -1, 8).transpose(0, 1)
-
-    expected = torch.nn.functional.scaled_dot_product_attention(
-        heads(q), heads(k), heads(v), attn_mask=mask, enable_gqa=True
-    )
-    with prefix_batch(starts, types):
-        actual = prefix_attention(None, 8, q, k, v)
-    torch.testing.assert_close(heads(actual), expected)
-    # A later dummy/profile run has no segment metadata.
-    assert prefix_attention(lambda *_: q, 8, q, k, v) is q
+from vllm_jev.d3_prefix import batch_spans, prefix_batch
 
 
 @pytest.mark.parametrize("types", [[0, 1], [1, 1, 1], [0, 1, 0]])
@@ -37,9 +15,60 @@ def test_invalid_segments_fail(types):
         batch_spans(torch.tensor([0, 3]), torch.tensor(types))
 
 
+def test_prefix_batch_cleans_up_after_error():
+    context = SimpleNamespace(additional_kwargs={"other": 123})
+    with pytest.raises(RuntimeError, match="failed"):
+        with prefix_batch(context, torch.tensor([0, 2]), torch.tensor([0, 1])):
+            raise RuntimeError("failed")
+    assert context.additional_kwargs == {"other": 123}
+
+
+def _attention():
+    """Run the real vLLM op and FakeTensor kernel without loading CUDA weights."""
+    from vllm.model_executor.layers.attention.attention import Attention
+
+    def profile(*args, output, **kwargs):
+        return output.fill_(-1)
+
+    layer = Attention.__new__(Attention)
+    torch.nn.Module.__init__(layer)
+    layer.layer_name = "layers.3.self_attn.attn"
+    layer.query_quant = None
+    layer.num_heads = 4
+    layer.num_kv_heads = 2
+    layer.head_size = layer.head_size_v = 8
+    layer.kv_cache = torch.empty(0)
+    layer.use_direct_call = False  # CUDA dispatch, also exercised on CPU.
+    layer.attn_backend = SimpleNamespace(forward_includes_kv_cache_update=False)
+    layer.kv_sharing_target_layer_name = None
+    layer.impl = SimpleNamespace(forward=profile)
+    return layer
+
+
+def _compile_attention(attention, inputs):
+    def step(q, k, v):
+        return attention(q, k, v)
+
+    # Mirror vLLM's AOT full-graph capture. The eager *backend* still runs
+    # Dynamo and fails on unsupported operations in fullgraph mode.
+    config = torch._dynamo.config
+    with (
+        config.patch(enable_aot_compile=True)
+        if hasattr(config, "enable_aot_compile")
+        else nullcontext()
+    ):
+        compiled = torch.compile(step, backend="eager", fullgraph=True, dynamic=False)
+    if hasattr(compiled, "aot_compile"):
+        return compiled.aot_compile((inputs, {}))
+    return compiled
+
+
 @pytest.mark.parametrize("enforce_eager", [False, True])
-def test_model_uses_full_attention_metadata(monkeypatch, enforce_eager):
+@torch.inference_mode()
+def test_profile_then_packed_requests(monkeypatch, enforce_eager):
     pytest.importorskip("triton")
+    from vllm.forward_context import ForwardContext, override_forward_context
+
     from vllm_jev import model
 
     base = model.VllmD3Qwen35ForEmbedding
@@ -48,13 +77,11 @@ def test_model_uses_full_attention_metadata(monkeypatch, enforce_eager):
     def init(self, **kwargs):
         torch.nn.Module.__init__(self)
         self.self_attn = torch.nn.Module()
-        self.self_attn.attn = torch.nn.Identity()
-        self.self_attn.attn.layer_name = "layers.3.self_attn.attn"
-        self.self_attn.attn.head_size = 2
+        self.self_attn.attn = _attention()
 
-    def forward(self, input_ids, **kwargs):
+    def forward(self, inputs_embeds, **kwargs):
         assert "token_type_ids" not in kwargs
-        return self.self_attn.attn(input_ids, input_ids, input_ids)
+        return run(*inputs_embeds)
 
     monkeypatch.setattr(base, "__init__", init)
     monkeypatch.setattr(base, "forward", forward)
@@ -66,14 +93,44 @@ def test_model_uses_full_attention_metadata(monkeypatch, enforce_eager):
         cls(vllm_config=vllm_config)
     config.hf_text_config.is_causal = False
     instance = cls(vllm_config=vllm_config)
-    ctx = SimpleNamespace(
-        attn_metadata={
-            "layers.3.self_attn.attn": SimpleNamespace(
-                query_start_loc=torch.tensor([0, 3])
+    layer = instance.self_attn.attn
+    ctx = ForwardContext(
+        no_compile_layers={layer.layer_name: layer}, attn_metadata=None, slot_mapping={}
+    )
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    gen = torch.Generator().manual_seed(17)
+    inputs = tuple(
+        torch.randn(12, heads * 8, generator=gen).to(device) for heads in (4, 2, 2)
+    )
+    with override_forward_context(ctx):
+        run = layer if enforce_eager else _compile_attention(layer, inputs)
+        assert (instance(None, None, inputs_embeds=inputs) == -1).all()
+        # One captured shape, two different boundaries and one plain pooling
+        # row. The last two tokens and last request slot are graph padding.
+        ctx.attn_metadata = {
+            layer.layer_name: SimpleNamespace(
+                query_start_loc=torch.tensor([0, 5, 8, 10, 10], device=device)
             )
         }
-    )
-    monkeypatch.setattr(model, "get_forward_context", lambda: ctx)
-    x = torch.tensor([[0.0, 0.0], [0.0, 0.0], [3.0, 6.0]])
-    y = instance(x, None, token_type_ids=torch.tensor([0, 1, 1]))
-    torch.testing.assert_close(y[:2], torch.tensor([[0.0, 0.0], [1.0, 2.0]]))
+        for split in (2, 4):
+            types = [0] * split + [1] * (5 - split) + [0, 1, 1, 0, 0]
+            actual = instance(
+                None,
+                None,
+                inputs_embeds=inputs,
+                token_type_ids=torch.tensor(types, device=device),
+            )
+            mask = torch.zeros(10, 10, device=device, dtype=torch.bool)
+            for start, mid, end in [(0, split, 5), (5, 6, 8), (8, 10, 10)]:
+                mask[start:mid, start:mid] = True
+                mask[mid:end, start:end] = True
+            expected = torch.nn.functional.scaled_dot_product_attention(
+                *(x[:10].reshape(10, -1, 8).transpose(0, 1) for x in inputs),
+                attn_mask=mask,
+                enable_gqa=True,
+            )
+            torch.testing.assert_close(
+                actual[:10], expected.transpose(0, 1).reshape(10, -1)
+            )
+            assert not actual[10:].any()
+        assert (instance(None, None, inputs_embeds=inputs) == -1).all()

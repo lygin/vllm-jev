@@ -25,6 +25,12 @@ curl -sS http://127.0.0.1:8000/v1/systemone \
 
 本路径支持文本和顶层 `images`，只使用原生模板顺序。每题独立预填充，支持混批，暂未跨题复用 State。CLI 保留 V1 runner，禁用分块预填充和前缀缓存。默认由 vLLM 选择执行模式。若编译或 CUDA Graph 捕获失败，可在启动命令末尾追加 `--enforce-eager` 回退。无需安装 `vllm_srun`。
 
+### Lite 的编译与验证
+
+CUDA 路径保留 vLLM 的 `Attention.forward` 和原生算子 `vllm::unified_attention_with_output`。外层模型在进入已编译的语言模型前算出每条序列的 State 边界，保存在本次前向的 `ForwardContext.additional_kwargs` 中。算子执行时读取这些边界，按序列调用 SDPA 并写入 vLLM 的输出缓冲区。启动预跑没有边界信息，沿用原生 Attention 后端。退出本次前向时清理边界。
+
+这使 TorchDynamo 能追踪语言模型，动态分段逻辑在 vLLM 默认的分段编译边界内执行。请保留默认的 Attention 切图配置。Pooling 模式下的实际 CUDA Graph 捕获和重放需在目标 GPU 上验证。建议用上面的请求预热，再切换 State 长度和同一请求中的题数，对比默认模式和 `--enforce-eager` 的选项概率。
+
 ## 1. 模型特点
 
 WeMM-JEV 是基于 Qwen3.8-27B 的多模态决策模型，官方格式为 `d3-code-readout-v1`：

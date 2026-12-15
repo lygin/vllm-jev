@@ -209,8 +209,8 @@ class VllmD3PrefixQwen35ForEmbedding(VllmD3Qwen35ForEmbedding):
         if getattr(config.hf_text_config, "is_causal", True):
             raise ValueError("d3 prefix_bidir requires encoder-only attention")
         super().__init__(vllm_config=vllm_config, prefix=prefix)
-        # Keep the registered vLLM layers and their packed sequence metadata.
-        # Only replace the inner attention call on this model's language layers.
+        # Keep Attention.forward intact. On CUDA it emits vLLM's built-in
+        # compilation split op, so dynamic splits stay outside compiled graphs.
         layers = [
             module
             for name, module in self.named_modules()
@@ -220,9 +220,7 @@ class VllmD3PrefixQwen35ForEmbedding(VllmD3Qwen35ForEmbedding):
             raise RuntimeError("no Qwen3.5 full attention layers for d3 prefix_bidir")
         self._d3_layer_name = layers[0].layer_name
         for layer in layers:
-            layer.forward = functools.partial(
-                prefix_attention, layer.forward, layer.head_size
-            )
+            layer.impl.forward = functools.partial(prefix_attention, layer.impl.forward)
 
     def forward(
         self,
@@ -236,8 +234,9 @@ class VllmD3PrefixQwen35ForEmbedding(VllmD3Qwen35ForEmbedding):
     ):
         scope = contextlib.nullcontext()
         if token_type_ids is not None:
-            metadata = get_forward_context().attn_metadata[self._d3_layer_name]
-            scope = prefix_batch(metadata.query_start_loc, token_type_ids)
+            context = get_forward_context()
+            metadata = context.attn_metadata[self._d3_layer_name]
+            scope = prefix_batch(context, metadata.query_start_loc, token_type_ids)
         with scope:
             return super().forward(
                 input_ids=input_ids,
