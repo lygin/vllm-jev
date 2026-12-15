@@ -19,7 +19,9 @@ import base64
 import binascii
 import io
 import json
+import logging
 import math
+import os
 import string
 import time
 import uuid
@@ -435,6 +437,54 @@ def _state_length(text, state, offsets, counts):
     raise ValueError("missing d3 question tokens")
 
 
+D3_WORKER = "vllm_jev.d3_worker.D3Worker"
+MAX_BRANCHES = 16
+
+
+def _shared_prefill(manifest):
+    """Whether this checkpoint can use the shared-state and single-text paths.
+
+    Lite, Pro and Flash releases differ in their readout, tokenizer and chat
+    template files but share the same model structure. Gate on the attention
+    mode and protocol, not on those file hashes: the prompt wrapper and the
+    state boundary are checked against the loaded template and tokenizer.
+    """
+    return (
+        manifest.get("attention_mode") == "prefix_bidir"
+        and manifest.get("prompt_protocol") == PROTOCOL
+    )
+
+
+def _shared_multi(manifest, payload):
+    return (
+        len(payload.questions) > 1 and not payload.images and _shared_prefill(manifest)
+    )
+
+
+def _pack_questions(jobs, limit):
+    """Pack consecutive distinct text prompts without truncating any question."""
+    base = []
+    state = 0
+    suffixes = []
+    for _, question, ids, _ in jobs:
+        split = question.state_length
+        if suffixes and (
+            len(suffixes) >= MAX_BRANCHES
+            or len(base) + len(ids) - split > limit
+            or split != state
+            or base[:split] != ids[:split]
+        ):
+            yield base, state, suffixes
+            suffixes = []
+        if not suffixes:
+            state = split
+            base = ids[:split]
+        base.extend(ids[split:])
+        suffixes.append(len(ids) - split)
+    if suffixes:
+        yield base, state, suffixes
+
+
 class D3Service:
     # Names the model family in errors.
     label = "d3"
@@ -454,6 +504,13 @@ class D3Service:
         manifest = json.loads((model_path / MANIFEST_FILE).read_text())
         self.manifest = manifest
         self.engine_client = engine_client
+        parallel = getattr(
+            getattr(engine_client, "vllm_config", None), "parallel_config", None
+        )
+        self.state_once = (
+            _shared_prefill(manifest)
+            and getattr(parallel, "worker_cls", None) == D3_WORKER
+        )
         self.codes = manifest["codes"]
         self.hidden_size = manifest["hidden_size"]
         self.temperature = float(manifest["temperature"])
@@ -471,6 +528,29 @@ class D3Service:
         )
         self.processor.image_processor.size = dict(self.image_size)
         self.tokenizer = self.processor.tokenizer
+        self._single_wrapper = None
+        if (
+            _shared_prefill(manifest)
+            and os.getenv("VLLM_JEV_D3_SINGLE", "1") != "0"
+            and getattr(self.tokenizer, "backend_tokenizer", None) is not None
+            and self.tokenizer.backend_tokenizer.truncation is None
+            and self.tokenizer.backend_tokenizer.padding is None
+        ):
+            # Only cache the fixed wrapper, never request content or results.
+            marker = "State:\n__jev_state__\n\nQuestion:\n__jev_question__"
+            template = chat_text(
+                self.tokenizer,
+                [
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": marker},
+                ],
+            )
+            if template.count(marker) == 1:
+                self._single_wrapper = template.split(marker)
+                logging.getLogger(__name__).info(
+                    "d3 single text fast path enabled (D3Worker=%s)",
+                    self.state_once,
+                )
         self.model_names = [model_id] if isinstance(model_id, str) else model_id
         self.model_id = self.model_names[0]
         self.semaphore = asyncio.Semaphore(max_inflight)
@@ -516,12 +596,21 @@ class D3Service:
             raise ValueError(f"image rejected by the processor: {error}") from error
         return images, counts
 
+    def _single_text(self, payload):
+        return (
+            len(payload.questions) == 1
+            and not payload.images
+            and getattr(self, "_single_wrapper", None) is not None
+        )
+
     def _compile(self, payload):
         images, counts = self._inputs(payload)
         order = context_order()
         prefix = self.manifest.get("attention_mode") == "prefix_bidir"
         if prefix and order != NATIVE_ORDER:
             raise ValueError("d3 prefix_bidir requires the native context order")
+        single = self._single_text(payload)
+        shared = _shared_multi(self.manifest, payload)
         invalid, rendered = {}, []
         for key, question in payload.questions.items():
             if not isinstance(key, str) or not key:
@@ -542,6 +631,13 @@ class D3Service:
             except ValueError as error:
                 invalid[key] = str(error)
                 continue
+            if single:
+                return self._single_prompt(
+                    payload.state, key, normalized_question, content
+                )
+            if shared:
+                rendered.append((key, normalized_question, content))
+                continue
             # Image prompts go through the processor's template, as the release does.
             text = chat_text(self.processor if images else self.tokenizer, conversation)
             rendered.append((key, normalized_question, text))
@@ -550,6 +646,8 @@ class D3Service:
                 "invalid questions: "
                 + "; ".join(f"{key}: {reason}" for key, reason in invalid.items())
             )
+        if shared:
+            return self._shared_prompts(payload.state, rendered)
         encoded = self.tokenizer(
             [text for _, _, text in rendered],
             add_special_tokens=False,
@@ -565,7 +663,61 @@ class D3Service:
             sequences.append((key, question, encoded["input_ids"][i]))
         return self._prompts(sequences, images, counts)
 
-    def _prompts(self, sequences, images, counts):
+    def _single_prompt(self, state, key, question, content):
+        # The wrapper and native order are fixed for this checkpoint. With no
+        # truncation or padding the Rust tokenizer can find the first blank
+        # line character directly, including punctuation merged across it.
+        before, after = self._single_wrapper
+        text = before + content + after
+        encoded = self.tokenizer.backend_tokenizer.encode(
+            text, add_special_tokens=False
+        )
+        shown = EMPTY_STATE if state is None or state == "" else describe(state)
+        boundary = len(before) + len("State:\n") + len(shown)
+        split = encoded.char_to_token(boundary)
+        if split is None:
+            split = _state_length(text, state, encoded.offsets, [])
+        row = key, replace(question, state_length=split), encoded.ids
+        return self._prompts([row], [], [], shared=True)
+
+    def _shared_prompts(self, state, rendered):
+        # All user turns have the same State section. Render the fixed ChatML
+        # wrapper once. Keep both newlines with the state for BPE, even when
+        # the final punctuation merges with them into a question-side token.
+        first = rendered[0][2]
+        text = chat_text(
+            self.tokenizer,
+            [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": first},
+            ],
+        )
+        before, found, after = text.partition(first)
+        shown = EMPTY_STATE if state is None or state == "" else describe(state)
+        header = "State:\n" + shown + "\n\n"
+        if not found or not first.startswith(header + "Question:"):
+            raise ValueError("unexpected d3 prefix_bidir prompt template")
+        tails = [content[len(header) :] + after for _, _, content in rendered]
+        unique = list(dict.fromkeys(tails))
+        encoded = self.tokenizer(
+            [before + header, *unique],
+            add_special_tokens=False,
+            return_offsets_mapping=True,
+        )
+        head, *suffixes = encoded["input_ids"]
+        length = _state_length(text, state, encoded["offset_mapping"][0], [])
+        ids = dict(zip(unique, suffixes))
+        return self._prompts(
+            [
+                (key, replace(question, state_length=length), head + ids[tail])
+                for (key, question, _), tail in zip(rendered, tails)
+            ],
+            [],
+            [],
+            shared=True,
+        )
+
+    def _prompts(self, sequences, images, counts, *, shared=False):
         """vLLM prompts for ``(key, question, token ids)``; overlong questions fail the request."""
         compiled, over = [], {}
         for key, question, ids in sequences:
@@ -574,9 +726,14 @@ class D3Service:
                     f"{self.label} prompt image placeholders do not match its images"
                 )
             # vLLM expands each image placeholder into the image's tokens.
-            expected, image = [], iter(counts)
-            for token in ids:
-                expected += [token] * (next(image) if token == self.image_pad else 1)
+            if shared:
+                expected = ids.copy()
+            else:
+                expected, image = [], iter(counts)
+                for token in ids:
+                    expected += [token] * (
+                        next(image) if token == self.image_pad else 1
+                    )
             if len(expected) > self.max_length:
                 over[key] = len(expected)
                 continue
@@ -598,7 +755,15 @@ class D3Service:
             )
         return compiled
 
-    async def _hidden(self, expected: list[int], prompt: dict, state_length=None):
+    async def _hidden(
+        self,
+        expected: list[int],
+        prompt: dict,
+        state_length=None,
+        branches=None,
+        *,
+        single=False,
+    ):
         request_id = f"d3-{uuid.uuid4().hex}"
         complete = False
         async with self.semaphore:
@@ -606,7 +771,9 @@ class D3Service:
                 final = None
                 async for output in self.engine_client.encode(
                     prompt=prompt,
-                    pooling_params=_pooling_params(state_length),
+                    pooling_params=_pooling_params(
+                        state_length, branches, single=single
+                    ),
                     request_id=request_id,
                 ):
                     final = output
@@ -617,7 +784,9 @@ class D3Service:
                         f"vLLM tokenization differs from the {self.label} prompt"
                     )
                 hidden = torch.as_tensor(final.outputs.data).reshape(-1)
-                if hidden.numel() != self.hidden_size:
+                if hidden.numel() != self.hidden_size * (
+                    len(branches) if branches else 1
+                ):
                     raise RuntimeError(
                         f"vLLM returned an incomplete {self.label} state"
                     )
@@ -633,21 +802,57 @@ class D3Service:
 
         started = time.perf_counter()
         compiled = await _compile_serialized(self.compile_lock, self._compile, payload)
-        states = await _gather_cancel_on_error(
-            self._hidden(expected, prompt, question.state_length)
-            for _, question, expected, prompt in compiled
-        )
+        shared = _shared_multi(self.manifest, payload)
+        if shared:
+            # Share only identical model inputs within this request. Decode
+            # each key separately because application labels can differ.
+            unique = {}
+            indices = [
+                unique.setdefault((question.state_length, tuple(expected)), i)
+                for i, (_, question, expected, _) in enumerate(compiled)
+            ]
+            jobs = [compiled[i] for i in unique.values()]
+        else:
+            jobs = compiled
+        single = self._single_text(payload)
+        if single:
+            _, question, expected, prompt = compiled[0]
+            states = [
+                await self._hidden(
+                    expected, prompt, question.state_length, single=self.state_once
+                )
+            ]
+        elif shared and self.state_once:
+            packed = list(_pack_questions(jobs, self.max_length))
+            outputs = await _gather_cancel_on_error(
+                self._hidden(ids, {"prompt_token_ids": ids.copy()}, split, branches)
+                for ids, split, branches in packed
+            )
+            states = [
+                state for out in outputs for state in out.view(-1, self.hidden_size)
+            ]
+        else:
+            states = await _gather_cancel_on_error(
+                self._hidden(expected, prompt, question.state_length)
+                for _, question, expected, prompt in jobs
+            )
+        if shared:
+            by_index = dict(zip(unique.values(), states))
+            states = [by_index[i] for i in indices]
         answers = {}
         for (key, question, _, _), hidden in zip(compiled, states):
-            probabilities = readout(
-                hidden, self.readout, len(question.keys), self.temperature
-            )
+            count = len(question.keys)
+            weight = self.readout[:count] if shared or single else self.readout
+            probabilities = readout(hidden, weight, count, self.temperature)
             try:
                 answers[key] = self._answer(question, probabilities)
             except ValueError as error:
                 raise RuntimeError(
                     f"{self.label} readout failed for {key}: {error}"
                 ) from error
+        metadata = {"inference_seconds": time.perf_counter() - started}
+        if shared and self.state_once:
+            metadata["compute_tokens"] = sum(len(ids) for ids, _, _ in packed)
         return {
             "model": self.model_id,
             "answers": answers,
@@ -655,14 +860,14 @@ class D3Service:
                 "input_tokens": sum(len(expected) for _, _, expected, _ in compiled),
                 "output_tokens": 0,
             },
-            "metadata": {"inference_seconds": time.perf_counter() - started},
+            "metadata": metadata,
         }
 
     def _answer(self, question: Question, probabilities) -> dict:
         return answer(question, probabilities)
 
 
-def _pooling_params(state_length=None):
+def _pooling_params(state_length=None, branches=None, *, single=False):
     from vllm import PoolingParams
 
     # The last position's final state, without the embedding normalization.
@@ -670,4 +875,8 @@ def _pooling_params(state_length=None):
     if state_length is not None:
         # V1 expands this per-request split into packed token_type_ids.
         extra = {"compressed_token_type_ids": state_length}
+        if single:
+            extra["jev_d3_single"] = True
+        if branches and len(branches) > 1:
+            extra["jev_d3_branches"] = branches
     return PoolingParams(task="embed", use_activation=False, extra_kwargs=extra)

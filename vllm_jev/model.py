@@ -255,7 +255,19 @@ class VllmD3PrefixQwen35ForEmbedding(VllmD3Qwen35ForEmbedding):
         **kwargs,
     ):
         scope = contextlib.nullcontext()
-        if token_type_ids is not None:
+        rows = kwargs.pop("d3_layout", None)
+        single = kwargs.pop("d3_single_rows", None)
+        if single is not None:
+            from .d3_single import single_batch
+
+            scope = single_batch(
+                get_forward_context(), single, positions.device, self._d3_flash
+            )
+        elif rows is not None:
+            from .d3_shared import shared_batch
+
+            scope = shared_batch(get_forward_context(), rows, positions, self._d3_flash)
+        elif token_type_ids is not None:
             context = get_forward_context()
             metadata = context.attn_metadata[self._d3_layer_name]
             scope = prefix_batch(

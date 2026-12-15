@@ -188,7 +188,26 @@ def test_profile_then_packed_requests(monkeypatch, enforce_eager, flash):
             )
             assert not actual[10:].any()
         assert (instance(None, None, inputs_embeds=inputs) == -1).all()
-    assert calls == ([[0, 2, 5, 6, 8, 10], [0, 4, 5, 6, 8, 10]] if flash else [])
+        assert calls == ([[0, 2, 5, 6, 8, 10], [0, 4, 5, 6, 8, 10]] if flash else [])
+        if flash:
+            # Same compiled callable, lengths now come directly from V1.
+            rows = [(4, 5), (1, 3), (1, 2)]
+            actual = instance(
+                None,
+                torch.arange(12, device=device),
+                inputs_embeds=inputs,
+                d3_single_rows=rows,
+            )
+            ref = instance(
+                None,
+                None,
+                inputs_embeds=inputs,
+                token_type_ids=torch.tensor(
+                    [0, 0, 0, 0, 1, 0, 1, 1, 0, 1], device=device
+                ),
+            )
+            torch.testing.assert_close(actual, ref)
+            assert calls[-2:] == [[0, 4, 5, 6, 8, 9, 10]] * 2
 
 
 @pytest.mark.skipif(

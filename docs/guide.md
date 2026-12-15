@@ -203,11 +203,11 @@ First use downloads the pinned release (about 52 GB of bf16 weights), checks its
 
 Responses follow the release: Choice returns `choice`, `probabilities` and an entropy-based `confidence`; Noul returns `noul`; Score returns `score`, `probabilities`, `confidence` and `legend`. vLLM's attention kernels differ from the release's SDPA path, so probabilities can differ slightly and near-ties can flip.
 
-#### WeMM-Decision-Lite (prefix_bidir)
+#### WeMM-Decision Lite/Pro/Flash (prefix_bidir)
 
 For local d3 checkpoints with `attention_mode=prefix_bidir`, state tokens see only
-the state. Question tokens see the full row. Each question remains a separate
-sequence, including when two questions share the same state.
+the state. Each question sees the state and its own tokens. By default each
+distinct question runs as a separate sequence.
 
 On CUDA with FlashAttention 3, the plugin combines these regions into one
 variable-length attention call per full-attention layer. It gathers state K/V
@@ -218,6 +218,49 @@ the same server with `VLLM_JEV_D3_FLASH_ATTN=0` for the SDPA baseline, then
 unset the variable for the batched path. Compare answer probabilities, throughput,
 tail latency and peak memory with the same prompts and concurrency. Include long
 image prompts when sizing memory. Floating-point differences can affect close ties.
+
+Every local d3 checkpoint with `attention_mode=prefix_bidir` and the
+`d3_code_readout_v1` protocol can use the text fast paths, including Lite, Pro
+and Flash exports whose readout, tokenizer and chat template files differ.
+The adapter checks the loaded chat template and tokenizer rather than pinning
+release file hashes. For text requests with multiple questions it tokenizes
+the state once, combines identical prompts within the request and scores only
+the applicable answer codes.
+
+To test shared GPU prefill on one H20 with vLLM 0.29.0, add
+`--worker-cls vllm_jev.d3_worker.D3Worker` to the same serve command. The same
+option works for Pro and Flash checkpoints with the same model structure.
+This experimental worker requires V1, FA3 and FlashInfer GDN with whole
+prompts, 24 GDN layers, 128-wide heads and width-four convolutions.
+Use piecewise CUDA graphs or eager execution. Keep prefix caching and chunked
+prefill disabled. Remove the worker option to return to separate GPU prompts.
+
+The worker packs up to 16 distinct questions per group within the model length
+limit. It restarts each question's positions, convolution history and GDN
+recurrence at its own state boundary. Attention gathers only the state and
+that question's K/V. Splitting a group repeats the state. The service keeps
+`usage.input_tokens` as the sum over original prompts. With the worker enabled,
+`metadata.compute_tokens` reports the packed token count for multi-question
+text requests. Single questions and images still submit ordinary prompts.
+
+For these checkpoints, single text questions use a fixed ChatML wrapper,
+a direct tokenizer boundary lookup and a readout limited to valid options.
+The optimization stores no request content. When every request in the batch
+is a single text question, `D3Worker` takes lengths directly from the V1 runner
+and uploads FA3 and GDN indices together. A fused Triton kernel computes the
+causal convolution, SiLU, Q/K normalization and gates. FlashInfer starts each
+row from zero and writes its outputs directly, without updating the recurrent
+cache. Other batches retain their existing execution paths.
+
+Set `VLLM_JEV_D3_SINGLE=0` and restart to disable just the single-question
+changes. For an A/B test keep the same worker, precision and graph settings.
+Compare scores and latency at fixed input lengths with distinct states. Exclude
+warmup requests to avoid counting first-use Triton compilation.
+
+Before deploying, compare answers and probabilities against separate requests
+at the same precision, check GPU memory and test batches mixing long and short
+requests. GDN chunk boundaries and FP8 scaling can change scores. No request
+shares a cached state with another request.
 
 ### pplx-decider
 

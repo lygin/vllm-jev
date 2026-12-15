@@ -1,0 +1,119 @@
+"""Opt-in V1 worker for shared-state d3 prefix_bidir prefill on Hopper."""
+
+import json
+from functools import partial
+from pathlib import Path
+
+import torch
+from vllm.config.compilation import CUDAGraphMode
+from vllm.forward_context import get_forward_context
+from vllm.v1.worker.gpu_worker import Worker
+
+from .d3 import MANIFEST_FILE, _shared_prefill
+from .d3_conv import causal_conv
+from .d3_shared import _GDN_KEY, layout, pool
+from .d3_single import SingleBatch
+
+
+def _model_kwargs(runner, original):
+    batch = runner.input_batch
+    params = batch.get_pooling_params()
+    if params and all((p.extra_kwargs or {}).get("jev_d3_single") for p in params):
+        lengths = runner.optimistic_seq_lens_cpu[: batch.num_reqs].tolist()
+        rows = [
+            (p.extra_kwargs["compressed_token_type_ids"], length)
+            for p, length in zip(params, lengths, strict=True)
+        ]
+        return {"d3_single_rows": rows}
+    if not any("jev_d3_branches" in (p.extra_kwargs or {}) for p in params):
+        return original()
+    lengths = runner.optimistic_seq_lens_cpu[: batch.num_reqs].tolist()
+    return {"d3_layout": layout(params, lengths)}
+
+
+def _core(layer, original, mixed_qkv, b, a, core_attn_out):
+    # Runs inside vLLM's existing opaque GDN op, outside Dynamo capture.
+    batch = get_forward_context().additional_kwargs.get(_GDN_KEY)
+    if batch is None:
+        return original(mixed_qkv=mixed_qkv, b=b, a=a, core_attn_out=core_attn_out)
+
+    from flashinfer.gdn_prefill import chunk_gated_delta_rule
+
+    if isinstance(batch, SingleBatch):
+        if not batch.supports(layer, mixed_qkv, b, a, core_attn_out):
+            return original(mixed_qkv=mixed_qkv, b=b, a=a, core_attn_out=core_attn_out)
+        return batch.forward(
+            layer, mixed_qkv, b, a, core_attn_out, chunk_gated_delta_rule
+        )
+
+    from vllm.third_party.flash_linear_attention.ops import fused_post_conv_prep
+
+    conv = causal_conv(mixed_qkv, layer.conv1d.weight, batch.history)
+    inputs = fused_post_conv_prep(
+        conv,
+        a.index_select(0, batch.order),
+        b.index_select(0, batch.order),
+        layer.A_log,
+        layer.dt_bias,
+        layer.num_k_heads,
+        layer.head_k_dim,
+        layer.head_v_dim,
+        apply_l2norm=True,
+        output_g_exp=True,
+    )
+    batch.recurrent(chunk_gated_delta_rule, inputs, core_attn_out)
+
+
+class D3Worker(Worker):
+    """Install hooks on this worker's model only, before profiling and capture."""
+
+    def load_model(self, *, load_dummy_weights=False):
+        config = self.vllm_config
+        if config.compilation_config.cudagraph_mode.mixed_mode() == CUDAGraphMode.FULL:
+            raise ValueError("D3Worker requires piecewise CUDA graphs or eager prefill")
+        path = Path(config.model_config.model) / MANIFEST_FILE
+        # Lite, Pro and Flash exports have different files but the same
+        # structure; any d3 prefix_bidir checkpoint may use this worker.
+        if (
+            not path.is_file()
+            or not _shared_prefill(json.loads(path.read_text()))
+            or config.parallel_config.world_size != 1
+            or config.use_v2_model_runner
+            or config.cache_config.enable_prefix_caching
+            or config.scheduler_config.enable_chunked_prefill
+            or torch.cuda.get_device_capability()[0] != 9
+        ):
+            raise ValueError(
+                "D3Worker requires a single Hopper GPU and a whole-prompt "
+                "d3 prefix_bidir checkpoint on V1"
+            )
+        super().load_model(load_dummy_weights=load_dummy_weights)
+        runner = self.model_runner
+        model = runner.get_model()
+        layers = [
+            m for name, m in model.named_modules() if name.endswith(".linear_attn")
+        ]
+        if (
+            getattr(model, "_d3_flash", None) is None
+            or len(layers) != 24
+            or any(
+                layer.gdn_prefill_backend != "flashinfer"
+                or layer.conv_kernel_size != 4
+                or layer.conv1d.bias is not None
+                or layer.activation != "silu"
+                or layer.head_k_dim != 128
+                or layer.head_v_dim != 128
+                or layer.tp_size != 1
+                for layer in layers
+            )
+        ):
+            raise ValueError(
+                "D3Worker requires d3 prefix_bidir with 24 GDN layers, "
+                "FA3 and FlashInfer GDN"
+            )
+        runner._init_model_kwargs = partial(
+            _model_kwargs, runner, runner._init_model_kwargs
+        )
+        model.pooler.forward = partial(pool, model.pooler.forward)
+        for layer in layers:
+            layer._forward_core = partial(_core, layer, layer._forward_core)

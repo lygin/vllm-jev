@@ -801,3 +801,138 @@ def test_image_cap_equals_the_release_engine():
         actual = d3.load_image(value)
         assert actual.size == expected.size
         assert actual.tobytes() == expected.tobytes()
+
+
+def test_shared_multi_text(tmp_path, monkeypatch):
+    def tokenize(self, text, add_special_tokens, return_offsets_mapping):
+        assert not add_special_tokens and return_offsets_mapping
+        return {
+            "input_ids": [list(map(ord, t)) for t in text],
+            "offset_mapping": [[(i, i + 1) for i in range(len(t))] for t in text],
+        }
+
+    monkeypatch.setattr(FakeTokenizer, "__call__", tokenize)
+    service, engine = make_service(
+        tmp_path,
+        monkeypatch,
+        attention_mode="prefix_bidir",
+        prompt_protocol=d3.PROTOCOL,
+        files={"readout.safetensors": "pro", "tokenizer.json": "flash"},
+    )
+    alias = dict(COLOR, criteria={"A: Red": None, "B: Blue": None})
+    payload = request(
+        {"first": COLOR, "other": {"type": "noul"}, "same": alias},
+        state="x!\n\nQuestion: 中文",
+    )
+    optimized = service._compile(payload)
+    # Pro and Flash releases have different readout, tokenizer and template
+    # files; only the attention mode and protocol gate the shared path.
+    assert d3._shared_multi(service.manifest, payload)
+    service.manifest["files"] = {}
+    assert service._compile(payload) == optimized
+    assert d3._shared_multi(service.manifest, payload)
+    service.manifest["attention_mode"] = "noncausal_full_attention"
+    assert not d3._shared_multi(service.manifest, payload)
+    service.manifest["attention_mode"] = "prefix_bidir"
+    service.manifest["prompt_protocol"] = "other"
+    assert not d3._shared_multi(service.manifest, payload)
+    service.manifest["prompt_protocol"] = d3.PROTOCOL
+    assert not d3._shared_multi(service.manifest, request({"q": COLOR}))
+    assert not d3._shared_multi(
+        service.manifest, request(payload.questions, images=[data_url()])
+    )
+    response = run(service, payload)
+    assert list(response["answers"]) == ["first", "other", "same"]
+    assert len(engine.requests) == 2
+    assert (
+        response["answers"]["first"]["probabilities"]["A"]
+        == response["answers"]["same"]["probabilities"]["A: Red"]
+    )
+    assert response["usage"]["input_tokens"] == sum(len(r[2]) for r in optimized)
+    assert "compute_tokens" not in response["metadata"]
+    service.state_once = True
+    vectors = torch.stack(engine.states)
+
+    async def encode(prompt, pooling_params, request_id):
+        extra = pooling_params.extra_kwargs
+        split = extra["compressed_token_type_ids"]
+        assert extra["jev_d3_branches"] == [
+            len(row[2]) - split for row in optimized[:2]
+        ]
+        ids = prompt["prompt_token_ids"]
+        assert ids == optimized[0][2] + optimized[1][2][split:]
+        yield SimpleNamespace(
+            finished=True, prompt_token_ids=ids, outputs=SimpleNamespace(data=vectors)
+        )
+
+    engine.encode = encode
+    packed = run(service, payload)
+    assert packed["usage"] == response["usage"]
+    assert packed["answers"] == response["answers"]
+    assert (
+        packed["metadata"]["compute_tokens"]
+        == len(optimized[0][2]) + len(optimized[1][2]) - optimized[1][1].state_length
+    )
+    vectors = vectors[0]
+    with pytest.raises(RuntimeError, match="incomplete"):
+        run(service, payload)
+    assert len(engine.aborted) == 1
+
+
+def test_shared_pack_limits():
+    q = SimpleNamespace(state_length=2)
+    jobs = [(str(i), q, [1, 2, i], {}) for i in range(18)]
+    assert [len(row[2]) for row in d3._pack_questions(jobs, 99)] == [16, 2]
+    jobs[2][2][0] = 42
+    groups = list(d3._pack_questions(jobs[:5], 4))
+    assert [row[0] for row in groups] == [[1, 2, 0, 1], [42, 2, 2], [1, 2, 3, 4]]
+
+
+def test_single_text_fast_path(tmp_path, monkeypatch):
+    from tokenizers import Tokenizer, models, pre_tokenizers
+
+    vocab = {"[UNK]": 0}
+    backend = Tokenizer(models.WordLevel(vocab, unk_token="[UNK]"))
+    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    monkeypatch.setattr(FakeTokenizer, "backend_tokenizer", backend, raising=False)
+    monkeypatch.setenv("VLLM_JEV_D3_SINGLE", "1")
+    service, engine = make_service(
+        tmp_path,
+        monkeypatch,
+        attention_mode="prefix_bidir",
+        prompt_protocol=d3.PROTOCOL,
+        files={"readout.safetensors": "pro"},
+    )
+    service.state_once = True
+    payload = request({"q": COLOR}, state="中文!\n\nQuestion: abc!")
+    assert service._single_text(payload)
+    assert not service._single_text(request({"q": COLOR}, images=[data_url()]))
+    assert not service._single_text(request({"a": COLOR, "b": COLOR}))
+    ref = d3.chat_text(
+        service.tokenizer,
+        d3.messages(payload.state, d3.normalize_question(COLOR).rendered, CODES),
+    )
+    full = backend.encode(ref, add_special_tokens=False)
+    split = d3._state_length(ref, payload.state, full.offsets, [])
+    response = run(service, payload)
+    assert response["usage"]["input_tokens"] == len(full.ids)
+    prompt, params = engine.requests[0]
+    assert prompt["prompt_token_ids"] == full.ids
+    assert params.extra_kwargs == {
+        "compressed_token_type_ids": split,
+        "jev_d3_single": True,
+    }
+    with pytest.raises(ValueError, match="reserved"):
+        service._compile(request({"q": COLOR}, state="<|image_pad|>"))
+    service.max_length = len(full.ids) - 1
+    with pytest.raises(ValueError, match="nothing was truncated"):
+        service._compile(payload)
+    monkeypatch.setenv("VLLM_JEV_D3_SINGLE", "0")
+    other, _ = make_service(
+        tmp_path,
+        monkeypatch,
+        attention_mode="prefix_bidir",
+        prompt_protocol=d3.PROTOCOL,
+        files={"readout.safetensors": "pro"},
+    )
+    assert not other._single_text(payload)
