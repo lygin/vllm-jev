@@ -203,6 +203,22 @@ First use downloads the pinned release (about 52 GB of bf16 weights), checks its
 
 Responses follow the release: Choice returns `choice`, `probabilities` and an entropy-based `confidence`; Noul returns `noul`; Score returns `score`, `probabilities`, `confidence` and `legend`. vLLM's attention kernels differ from the release's SDPA path, so probabilities can differ slightly and near-ties can flip.
 
+#### WeMM-Decision-Lite (prefix_bidir)
+
+For local d3 checkpoints with `attention_mode=prefix_bidir`, state tokens see only
+the state. Question tokens see the full row. Each question remains a separate
+sequence, including when two questions share the same state.
+
+On CUDA with FlashAttention 3, the plugin combines these regions into one
+variable-length attention call per full-attention layer. It gathers state K/V
+twice within that layer, using temporary storage proportional to the packed
+token count. This preserves vLLM's compilation boundary and piecewise CUDA graphs.
+Other backends use rectangular SDPA calls. To compare on the same GPU, restart
+the same server with `VLLM_JEV_D3_FLASH_ATTN=0` for the SDPA baseline, then
+unset the variable for the batched path. Compare answer probabilities, throughput,
+tail latency and peak memory with the same prompts and concurrency. Include long
+image prompts when sizing memory. Floating-point differences can affect close ties.
+
 ### pplx-decider
 
 [pplx-decider-v1.3](https://huggingface.co/perplexity-ai/pplx-decider-v1.3) (27B, Qwen3.8) and [pplx-decider-flash-v1.3](https://huggingface.co/perplexity-ai/pplx-decider-flash-v1.3) (4B, Qwen3.5) are Perplexity's decision models. They run on Linux and answer Choice, Noul and Score through `/v1/systemone`. Like WeMM-JEV, they keep the full-attention layers bidirectional and score up to 255 answer codes with a separate readout, but they use their own request protocol (`joint-chunked-readout-v1`, version 4).

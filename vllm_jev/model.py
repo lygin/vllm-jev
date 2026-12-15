@@ -2,6 +2,8 @@
 
 import contextlib
 import functools
+import logging
+import os
 
 import torch
 import triton
@@ -219,6 +221,26 @@ class VllmD3PrefixQwen35ForEmbedding(VllmD3Qwen35ForEmbedding):
         if not layers:
             raise RuntimeError("no Qwen3.5 full attention layers for d3 prefix_bidir")
         self._d3_layer_name = layers[0].layer_name
+        self._d3_flash = None
+        if (
+            not _D3_KUNLUN
+            and current_platform.is_cuda()
+            and os.getenv("VLLM_JEV_D3_FLASH_ATTN", "1") != "0"
+            and all(
+                getattr(layer.impl, "vllm_flash_attn_version", None) == 3
+                for layer in layers
+            )
+        ):
+            # Reuse the FA3 implementation already selected by vLLM for these
+            # encoder layers. Other platforms retain the rectangular SDPA path.
+            from vllm.vllm_flash_attn import flash_attn_varlen_func
+
+            self._d3_flash = functools.partial(flash_attn_varlen_func, fa_version=3)
+        logging.getLogger(__name__).info(
+            "D3 prefix_bidir using %s for %d full-attention layers",
+            "batched FlashAttention 3" if self._d3_flash else "SDPA",
+            len(layers),
+        )
         for layer in layers:
             layer.impl.forward = functools.partial(prefix_attention, layer.impl.forward)
 
@@ -236,7 +258,9 @@ class VllmD3PrefixQwen35ForEmbedding(VllmD3Qwen35ForEmbedding):
         if token_type_ids is not None:
             context = get_forward_context()
             metadata = context.attn_metadata[self._d3_layer_name]
-            scope = prefix_batch(context, metadata.query_start_loc, token_type_ids)
+            scope = prefix_batch(
+                context, metadata.query_start_loc, token_type_ids, self._d3_flash
+            )
         with scope:
             return super().forward(
                 input_ids=input_ids,

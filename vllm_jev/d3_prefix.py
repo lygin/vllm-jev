@@ -1,6 +1,8 @@
 """WeMM-Decision prefix-bidirectional attention for packed vLLM prefill."""
 
+from collections.abc import Callable
 from contextlib import contextmanager
+from dataclasses import dataclass
 
 import torch
 from torch.nn.functional import scaled_dot_product_attention
@@ -11,6 +13,12 @@ _SPANS_KEY = "vllm_jev.d3_prefix_spans"
 
 def batch_spans(query_start_loc: torch.Tensor, token_type_ids: torch.Tensor) -> _Spans:
     """Decode V1's packed 0 (state), 1 (question) segments once per forward."""
+    # Keep just one device-to-host synchronization per batch on CUDA.
+    if token_type_ids.is_cuda:
+        packed = torch.cat((query_start_loc, token_type_ids)).cpu()
+        query_start_loc, token_type_ids = packed.split(
+            (query_start_loc.numel(), token_type_ids.numel())
+        )
     starts = query_start_loc.tolist()
     types = token_type_ids.tolist()
     if not starts or starts[0] != 0 or starts[-1] != len(types):
@@ -29,12 +37,71 @@ def batch_spans(query_start_loc: torch.Tensor, token_type_ids: torch.Tensor) -> 
     return tuple(spans)
 
 
+@dataclass
+class _FlashBatch:
+    flash: Callable
+    cu_q: torch.Tensor
+    cu_k: torch.Tensor
+    kv_rows: torch.Tensor
+    max_q: int
+    max_k: int
+    tokens: int
+
+    def forward(self, query, key, value, output):
+        self.flash(
+            q=query[: self.tokens],
+            k=key.index_select(0, self.kv_rows),
+            v=value.index_select(0, self.kv_rows),
+            cu_seqlens_q=self.cu_q,
+            cu_seqlens_k=self.cu_k,
+            max_seqlen_q=self.max_q,
+            max_seqlen_k=self.max_k,
+            causal=False,
+            out=output[: self.tokens],
+        )
+        output[self.tokens :].zero_()
+        return output
+
+
+def _flash_batch(spans: _Spans, device: torch.device, flash: Callable) -> _FlashBatch:
+    """One varlen call per layer. Keep Q in place and duplicate only state K/V.
+
+    [S1,Q1,S2,Q2] queries attend to [S1 | S1,Q1 | S2 | S2,Q2] keys/values.
+    Separate offsets isolate both the requests and their two visibility regions.
+    """
+    cu_q, cu_k, rows = [0], [0], []
+    max_q = max_k = 0
+    for start, split, end in spans:
+        for left, right in ((start, split), (split, end)):
+            if left == right:  # Plain pooling row.
+                continue
+            cu_q.append(right)
+            rows.extend(range(start, right))
+            cu_k.append(len(rows))
+            max_q = max(max_q, right - left)
+            max_k = max(max_k, right - start)
+    # Upload all offsets and indices together and reuse them across layers.
+    packed = torch.tensor(
+        cu_q + cu_k + rows,
+        dtype=torch.int32,
+        device="cpu",
+        pin_memory=device.type == "cuda",
+    ).to(device, non_blocking=True)
+    q, k, indices = packed.split((len(cu_q), len(cu_k), len(rows)))
+    return _FlashBatch(flash, q, k, indices, max_q, max_k, cu_q[-1])
+
+
 @contextmanager
-def prefix_batch(context, query_start_loc, token_type_ids):
+def prefix_batch(context, query_start_loc, token_type_ids, flash=None):
     """Set the split once outside the compiled Qwen3.5 language model."""
     extra = context.additional_kwargs
     previous = extra.get(_SPANS_KEY)
-    extra[_SPANS_KEY] = batch_spans(query_start_loc, token_type_ids)
+    spans = batch_spans(query_start_loc, token_type_ids)
+    extra[_SPANS_KEY] = (
+        _flash_batch(spans, token_type_ids.device, flash)
+        if flash is not None and spans
+        else spans
+    )
     try:
         yield
     finally:
@@ -66,6 +133,9 @@ def prefix_attention(
         raise NotImplementedError(
             "d3 prefix_bidir does not support quantized attention output"
         )
+
+    if isinstance(spans, _FlashBatch):
+        return spans.forward(query, key, value, output)
 
     q, k, v = (x.transpose(0, 1).unsqueeze(0) for x in (query, key, value))
     for start, split, end in spans:

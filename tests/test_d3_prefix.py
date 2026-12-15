@@ -1,6 +1,8 @@
 """WeMM-Decision-Lite attention, including vLLM's compiled prefill path."""
 
+import sys
 from contextlib import nullcontext
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -63,9 +65,44 @@ def _compile_attention(attention, inputs):
     return compiled
 
 
+def _reference_flash(
+    *,
+    q,
+    k,
+    v,
+    cu_seqlens_q,
+    cu_seqlens_k,
+    max_seqlen_q,
+    max_seqlen_k,
+    causal,
+    out,
+    fa_version,
+):
+    """Exercise packing and out= on CPU without loading a CUDA extension."""
+    assert not causal and fa_version == 3
+    assert cu_seqlens_q.dtype == cu_seqlens_k.dtype == torch.int32
+    qs, ks = cu_seqlens_q.tolist(), cu_seqlens_k.tolist()
+    assert qs[0] == ks[0] == 0 and len(qs) == len(ks)
+    assert qs[-1] == len(q) == len(out)
+    assert ks[-1] == len(k) == len(v)
+    assert max_seqlen_q == max(b - a for a, b in zip(qs, qs[1:]))
+    assert max_seqlen_k == max(b - a for a, b in zip(ks, ks[1:]))
+    for i in range(len(qs) - 1):
+        a, b = qs[i : i + 2]
+        c, d = ks[i : i + 2]
+        assert a < b and c < d
+        result = torch.nn.functional.scaled_dot_product_attention(
+            *(x.transpose(0, 1) for x in (q[a:b], k[c:d], v[c:d])),
+            enable_gqa=True,
+        )
+        out[a:b].copy_(result.transpose(0, 1))
+    return out
+
+
+@pytest.mark.parametrize("flash", [False, True])
 @pytest.mark.parametrize("enforce_eager", [False, True])
 @torch.inference_mode()
-def test_profile_then_packed_requests(monkeypatch, enforce_eager):
+def test_profile_then_packed_requests(monkeypatch, enforce_eager, flash):
     pytest.importorskip("triton")
     from vllm.forward_context import ForwardContext, override_forward_context
 
@@ -74,10 +111,27 @@ def test_profile_then_packed_requests(monkeypatch, enforce_eager):
     base = model.VllmD3Qwen35ForEmbedding
     cls = model.VllmD3PrefixQwen35ForEmbedding
 
+    calls = []
+
+    def fake_flash(**kwargs):
+        calls.append(kwargs["cu_seqlens_q"].tolist())
+        return _reference_flash(**kwargs)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.vllm_flash_attn",
+        SimpleNamespace(flash_attn_varlen_func=fake_flash),
+    )
+    monkeypatch.setattr(
+        model, "current_platform", SimpleNamespace(is_cuda=lambda: True)
+    )
+    monkeypatch.setenv("VLLM_JEV_D3_FLASH_ATTN", "1" if flash else "0")
+
     def init(self, **kwargs):
         torch.nn.Module.__init__(self)
         self.self_attn = torch.nn.Module()
         self.self_attn.attn = _attention()
+        self.self_attn.attn.impl.vllm_flash_attn_version = 3
 
     def forward(self, inputs_embeds, **kwargs):
         assert "token_type_ids" not in kwargs
@@ -134,3 +188,44 @@ def test_profile_then_packed_requests(monkeypatch, enforce_eager):
             )
             assert not actual[10:].any()
         assert (instance(None, None, inputs_embeds=inputs) == -1).all()
+    assert calls == ([[0, 2, 5, 6, 8, 10], [0, 4, 5, 6, 8, 10]] if flash else [])
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA FlashAttention 3"
+)
+@torch.inference_mode()
+def test_hopper_flash_prefix_matches_sdpa():
+    from vllm.vllm_flash_attn import flash_attn_varlen_func, is_fa_version_supported
+
+    from vllm_jev.d3_prefix import _flash_batch
+
+    if not is_fa_version_supported(3):
+        pytest.skip("requires FlashAttention 3")
+    flash = partial(flash_attn_varlen_func, fa_version=3)
+    spans = ((0, 63, 152), (152, 215, 270), (270, 271, 271))
+    device = torch.device("cuda")
+    plan = _flash_batch(spans, device, flash)
+    gen = torch.Generator(device=device).manual_seed(21)
+    # Lite's GQA geometry, including strided V from the fused projection.
+    for _ in range(2):
+        data = torch.randn(
+            288, 24, 256, device=device, dtype=torch.bfloat16, generator=gen
+        )
+        q, k, v = data.split((16, 4, 4), dim=1)
+        expected = torch.zeros_like(q)
+        for start, mid, end in spans:
+            for left, right in ((start, mid), (mid, end)):
+                if left == right:
+                    continue
+                out = torch.nn.functional.scaled_dot_product_attention(
+                    *(
+                        x.transpose(0, 1).unsqueeze(0)
+                        for x in (q[left:right], k[start:right], v[start:right])
+                    ),
+                    enable_gqa=True,
+                )
+                expected[left:right] = out[0].transpose(0, 1)
+        actual = plan.forward(q, k, v, torch.full_like(q, float("nan")))
+        torch.testing.assert_close(actual, expected, atol=0.008, rtol=0.02)
+        assert not actual[271:].any()
