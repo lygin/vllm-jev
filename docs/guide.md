@@ -266,6 +266,37 @@ at the same precision, check GPU memory and test batches mixing long and short
 requests. GDN chunk boundaries and FP8 scaling can change scores. No request
 shares a cached state with another request.
 
+#### Decision-Lite readout and GDN profiling
+
+With the Hopper D3Worker, the dense 32-layer, 2560-wide Lite model and LAST
+embedding pooling, the compiled decoder runs through the final attention gate.
+The output projection, MLP and final norm run outside the compiled decoder on
+the last row of each question. Mixed batches also keep the last row of each
+ordinary embedding. Profiling runs without question metadata keep every row.
+Set `VLLM_JEV_D3_READOUT=0` and restart for the original full decoder. This
+setting has a separate AOT cache entry. Compare FP8 probabilities before rollout.
+
+For a short diagnostic run, set `VLLM_JEV_D3_PROFILE_EVERY=20` before starting
+the worker. The default of zero disables sampling. Search the EngineCore log for
+`d3_gdn`. CUDA events measure the current stream. A later forward reports the
+sample once ready, so the last sample may be absent. Exclude the warmup.
+`forward_ms` spans the decoder and readout. `gdn_ms` sums the GDN core stages
+across layers and excludes the surrounding GEMMs. Single batches report prep
+and rule. Shared batches separate prep, state, fork, questions and scatter.
+Check that fast_layers is 24 and fallback_layers is zero on Lite.
+
+Benchmark the recurrence alone on a free Hopper GPU with synthetic BF16
+inputs, 1000 state tokens and 100 tokens per question. The optional second
+command requires flash_qla and checks agreement before reporting its timing.
+
+```bash
+python -m vllm_jev.d3_bench --batch 1 2 4 8 12 --questions 1 4
+python -m vllm_jev.d3_bench --flashqla --batch 1 2 4 8 12 --questions 1 4
+```
+
+Times are median milliseconds per layer, including the state fork for multiple
+questions. The benchmark leaves the serving backend unchanged.
+
 ### pplx-decider
 
 [pplx-decider-v1.3](https://huggingface.co/perplexity-ai/pplx-decider-v1.3) (27B, Qwen3.8) and [pplx-decider-flash-v1.3](https://huggingface.co/perplexity-ai/pplx-decider-flash-v1.3) (4B, Qwen3.5) are Perplexity's decision models. They run on Linux and answer Choice, Noul and Score through `/v1/systemone`. Like WeMM-JEV, they keep the full-attention layers bidirectional and score up to 255 answer codes with a separate readout, but they use their own request protocol (`joint-chunked-readout-v1`, version 4).

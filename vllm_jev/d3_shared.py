@@ -40,30 +40,48 @@ class GDNBatch:
     cu_suffix: torch.Tensor
     owners: torch.Tensor
     split: int
+    readout: torch.Tensor
 
     def recurrent(self, rule, inputs, output):
         # FlashInfer returns one FP32 recurrent state per request. Each
         # question starts with its own copy of the matching state.
+        trace = getattr(self, "trace", None)
+        if trace is not None:
+            trace.mark("prep")
         states, final = rule(
             *(x[: self.split] for x in inputs),
             cu_seqlens=self.cu_state,
             output_final_state=True,
         )
+        if trace is not None:
+            trace.mark("state")
+        initial = final.index_select(0, self.owners)
+        if trace is not None:
+            trace.mark("fork")
         questions = rule(
             *(x[self.split :] for x in inputs),
-            initial_state=final.index_select(0, self.owners),
+            initial_state=initial,
             cu_seqlens=self.cu_suffix,
             output_final_state=False,
         )
-        output.index_copy_(0, self.order, torch.cat((states, questions)))
+        if trace is not None:
+            trace.mark("questions")
+        # Avoid materializing another full [tokens, heads, dim] tensor on Lite.
+        if output.shape[1:] == (32, 128):
+            output.index_copy_(0, self.order[: self.split], states)
+            output.index_copy_(0, self.order[self.split :], questions)
+        else:
+            output.index_copy_(0, self.order, torch.cat((states, questions)))
         output[len(self.order) :].zero_()
+        if trace is not None:
+            trace.mark("scatter")
 
 
 def plan(rows, device, flash):
     """Build FA3 visibility, RoPE indices and the two GDN batches once per step."""
     cu_q, cu_k, kv, positions = [0], [0], [], []
     cu_s, cu_b, owners = [0], [0], []
-    state_history, suffix_history = [], []
+    state_history, suffix_history, readout = [], [], []
     max_q = max_k = 0
     for owner, (state, *branches) in enumerate(rows):
         start = cu_q[-1]
@@ -77,6 +95,8 @@ def plan(rows, device, flash):
             left = cu_q[-1]
             right = left + size
             cu_q.append(right)
+            if i or not branches:
+                readout.append(right - 1)
             # State attends to itself. A suffix sees state and that suffix only.
             if i:
                 kv.append(prefix)
@@ -114,12 +134,18 @@ def plan(rows, device, flash):
     q, k, indices, hist = upload(
         torch.int32, cu_q, cu_k, np.concatenate(kv), history.ravel()
     )
-    pos, s, b, owner_indices, order = upload(
-        torch.long, np.concatenate(positions), cu_s, cu_b, owners, history[:, 3]
+    pos, s, b, owner_indices, order, ends = upload(
+        torch.long,
+        np.concatenate(positions),
+        cu_s,
+        cu_b,
+        owners,
+        history[:, 3],
+        readout,
     )
     return (
         _FlashBatch(flash, q, k, indices, max_q, max_k, cu_q[-1]),
-        GDNBatch(hist.view(-1, 4), order, s, b, owner_indices, cu_s[-1]),
+        GDNBatch(hist.view(-1, 4), order, s, b, owner_indices, cu_s[-1], ends),
         pos,
     )
 
@@ -136,7 +162,7 @@ def shared_batch(context, rows, positions, flash):
     extra[_SPANS_KEY] = attention
     extra[_GDN_KEY] = gdn
     try:
-        yield
+        yield gdn
     finally:
         target.copy_(saved)
         for key in (_SPANS_KEY, _GDN_KEY):

@@ -15,6 +15,10 @@ class SingleBatch:
     offsets: torch.Tensor
     cu_seqlens: torch.Tensor
 
+    @property
+    def readout(self):
+        return self.cu_seqlens[1:] - 1
+
     def supports(self, layer, mixed, b, a, output):
         n = len(self.offsets)
         return (
@@ -43,6 +47,9 @@ class SingleBatch:
         inputs = single_gdn_prep(
             mixed, layer.conv1d.weight, a, b, layer.A_log, layer.dt_bias, self.offsets
         )
+        trace = getattr(self, "trace", None)
+        if trace is not None:
+            trace.mark("prep")
         # Whole pooling rows never decode or resume. No recurrent cache
         # gather, per-request zeroing, final-state scatter or output copy.
         rule(
@@ -53,6 +60,8 @@ class SingleBatch:
             output=output[:tokens],
         )
         output[tokens:].zero_()
+        if trace is not None:
+            trace.mark("rule")
 
 
 def single_plan(rows, device, flash):
@@ -100,7 +109,7 @@ def single_batch(context, rows, device, flash):
     extra[_SPANS_KEY] = attention
     extra[_GDN_KEY] = gdn
     try:
-        yield
+        yield gdn
     finally:
         extra.pop(_SPANS_KEY, None)
         extra.pop(_GDN_KEY, None)

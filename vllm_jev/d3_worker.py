@@ -1,6 +1,8 @@
 """Opt-in V1 worker for shared-state d3 prefix_bidir prefill on Hopper."""
 
 import json
+import logging
+import os
 from functools import partial
 from pathlib import Path
 
@@ -11,6 +13,8 @@ from vllm.v1.worker.gpu_worker import Worker
 
 from .d3 import MANIFEST_FILE, _shared_prefill
 from .d3_conv import causal_conv
+from .d3_profile import GDNProfiler
+from .d3_readout import install_readout
 from .d3_shared import _GDN_KEY, layout, pool
 from .d3_single import SingleBatch
 
@@ -28,7 +32,10 @@ def _model_kwargs(runner, original):
     if not any("jev_d3_branches" in (p.extra_kwargs or {}) for p in params):
         return original()
     lengths = runner.optimistic_seq_lens_cpu[: batch.num_reqs].tolist()
-    return {"d3_layout": layout(params, lengths)}
+    kwargs = {"d3_layout": layout(params, lengths)}
+    if any(getattr(p, "task", None) != "embed" for p in params):
+        kwargs["d3_keep_all_tokens"] = True
+    return kwargs
 
 
 def _core(layer, original, mixed_qkv, b, a, core_attn_out):
@@ -39,9 +46,17 @@ def _core(layer, original, mixed_qkv, b, a, core_attn_out):
 
     from flashinfer.gdn_prefill import chunk_gated_delta_rule
 
+    trace = getattr(batch, "trace", None)
+    if trace is not None:
+        trace.mark("begin")
     if isinstance(batch, SingleBatch):
         if not batch.supports(layer, mixed_qkv, b, a, core_attn_out):
-            return original(mixed_qkv=mixed_qkv, b=b, a=a, core_attn_out=core_attn_out)
+            result = original(
+                mixed_qkv=mixed_qkv, b=b, a=a, core_attn_out=core_attn_out
+            )
+            if trace is not None:
+                trace.mark("fallback")
+            return result
         return batch.forward(
             layer, mixed_qkv, b, a, core_attn_out, chunk_gated_delta_rule
         )
@@ -126,6 +141,19 @@ class D3Worker(Worker):
         runner = self.model_runner
         model = runner.get_model()
         layers = _model_layers(model, config.model_config.hf_text_config)
+        text = config.model_config.hf_text_config
+        if text.num_hidden_layers == 32 and text.hidden_size == 2560:
+            enabled = os.getenv("VLLM_JEV_D3_READOUT", "1") != "0" and install_readout(
+                model, config
+            )
+            every = int(os.getenv("VLLM_JEV_D3_PROFILE_EVERY", "0"))
+            if every > 0:
+                model._d3_profiler = GDNProfiler(every)
+            logging.getLogger("vllm.vllm_jev.d3").info(
+                "Decision-Lite readout pruning=%s GDN profile interval=%d",
+                enabled,
+                every,
+            )
         runner._init_model_kwargs = partial(
             _model_kwargs, runner, runner._init_model_kwargs
         )

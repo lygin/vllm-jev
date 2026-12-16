@@ -255,6 +255,7 @@ class VllmD3PrefixQwen35ForEmbedding(VllmD3Qwen35ForEmbedding):
         **kwargs,
     ):
         scope = contextlib.nullcontext()
+        keep_all = kwargs.pop("d3_keep_all_tokens", False)
         rows = kwargs.pop("d3_layout", None)
         single = kwargs.pop("d3_single_rows", None)
         if single is not None:
@@ -273,14 +274,24 @@ class VllmD3PrefixQwen35ForEmbedding(VllmD3Qwen35ForEmbedding):
             scope = prefix_batch(
                 context, metadata.query_start_loc, token_type_ids, self._d3_flash
             )
-        with scope:
-            return super().forward(
+        with scope as batch:
+            finish = getattr(self, "_d3_finish", None)
+            profiler = getattr(self, "_d3_profiler", None)
+            if batch is not None and profiler is not None:
+                batch.trace = profiler.start(batch)
+            result = super().forward(
                 input_ids=input_ids,
                 positions=positions,
                 intermediate_tensors=intermediate_tensors,
                 inputs_embeds=inputs_embeds,
                 **kwargs,
             )
+            if finish is not None:
+                indices = batch.readout if batch is not None and not keep_all else None
+                result = finish(result, indices)
+            if batch is not None and getattr(batch, "trace", None) is not None:
+                batch.trace.mark("end")
+            return result
 
 
 class VllmImajevQwen35ForEmbedding(
