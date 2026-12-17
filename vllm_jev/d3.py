@@ -438,6 +438,7 @@ def _state_length(text, state, offsets, counts):
 
 
 D3_WORKER = "vllm_jev.d3_worker.D3Worker"
+D3_MLU_WORKER = "vllm_jev.d3_mlu_worker.D3MLUWorker"
 MAX_BRANCHES = 16
 
 
@@ -508,10 +509,12 @@ class D3Service:
         parallel = getattr(
             getattr(engine_client, "vllm_config", None), "parallel_config", None
         )
-        self.state_once = (
-            _shared_prefill(manifest)
-            and getattr(parallel, "worker_cls", None) == D3_WORKER
+        worker = getattr(parallel, "worker_cls", None)
+        self.state_once = _shared_prefill(manifest) and worker in (
+            D3_WORKER,
+            D3_MLU_WORKER,
         )
+        self._mlu_shared = worker == D3_MLU_WORKER
         self.codes = manifest["codes"]
         self.hidden_size = manifest["hidden_size"]
         self.temperature = float(manifest["temperature"])
@@ -820,7 +823,10 @@ class D3Service:
             _, question, expected, prompt = compiled[0]
             states = [
                 await self._hidden(
-                    expected, prompt, question.state_length, single=self.state_once
+                    expected,
+                    prompt,
+                    question.state_length,
+                    single=self.state_once and not self._mlu_shared,
                 )
             ]
         elif shared and self.state_once:

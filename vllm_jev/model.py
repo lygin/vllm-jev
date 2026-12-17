@@ -142,9 +142,20 @@ class VllmJevAnyPointerQwen3VLMoeForTokenEmbedding(
     """Native MoE Qwen3-VL image/text states for JevAny's Pointer head."""
 
 
-class VllmD3Qwen35ForEmbedding(
-    as_embedding_model(_d3_qwen35.Qwen3_5ForConditionalGeneration)
-):
+def _d3_backbone():
+    # MLU's RoPE cache is expanded to a full head. Pair its vision tower
+    # (skip_repeat + spatial lookup) with its matching rotary kernel, including
+    # during dummy image profiling before the first text request.
+    if current_platform.device_type == "mlu":
+        from vllm_mlu.model_executor.models.qwen3_5 import (
+            MLUQwen3_5ForConditionalGeneration,
+        )
+
+        return MLUQwen3_5ForConditionalGeneration
+    return _d3_qwen35.Qwen3_5ForConditionalGeneration
+
+
+class VllmD3Qwen35ForEmbedding(as_embedding_model(_d3_backbone())):
     """Native Qwen3.5 last-token states for the d3 and pplx-decider code readouts.
 
     These releases save a bare ``Qwen3_5Model``, so their weights lack the

@@ -25,6 +25,23 @@ def test_prefix_batch_cleans_up_after_error():
     assert context.additional_kwargs == {"other": 123}
 
 
+def test_d3_backbone_follows_active_platform(monkeypatch):
+    from vllm_jev import model
+
+    # Installing the MLU package alone must not affect CUDA or Kunlun.
+    vendor = object()
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_mlu.model_executor.models.qwen3_5",
+        SimpleNamespace(MLUQwen3_5ForConditionalGeneration=vendor),
+    )
+    platform = SimpleNamespace(device_type="cuda")
+    monkeypatch.setattr(model, "current_platform", platform)
+    assert model._d3_backbone() is model._d3_qwen35.Qwen3_5ForConditionalGeneration
+    platform.device_type = "mlu"
+    assert model._d3_backbone() is vendor
+
+
 def _attention():
     """Run the real vLLM op and FakeTensor kernel without loading CUDA weights."""
     from vllm.model_executor.layers.attention.attention import Attention

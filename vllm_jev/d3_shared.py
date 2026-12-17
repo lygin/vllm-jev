@@ -43,7 +43,7 @@ class GDNBatch:
     readout: torch.Tensor
 
     def recurrent(self, rule, inputs, output):
-        # FlashInfer returns one FP32 recurrent state per request. Each
+        # The kernel returns one FP32 recurrent state per request. Each
         # question starts with its own copy of the matching state.
         trace = getattr(self, "trace", None)
         if trace is not None:
@@ -143,11 +143,13 @@ def plan(rows, device, flash):
         history[:, 3],
         readout,
     )
-    return (
-        _FlashBatch(flash, q, k, indices, max_q, max_k, cu_q[-1]),
-        GDNBatch(hist.view(-1, 4), order, s, b, owner_indices, cu_s[-1], ends),
-        pos,
-    )
+    batch = GDNBatch(hist.view(-1, 4), order, s, b, owner_indices, cu_s[-1], ends)
+    if device.type == "mlu":
+        from .d3_mlu_shared import MLUBatch, flash_attention
+
+        flash = flash_attention
+        batch = MLUBatch(batch, cu_s, cu_b)
+    return _FlashBatch(flash, q, k, indices, max_q, max_k, cu_q[-1]), batch, pos
 
 
 @contextmanager

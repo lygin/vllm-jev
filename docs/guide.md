@@ -227,6 +227,80 @@ release file hashes. For text requests with multiple questions it tokenizes
 the state once, combines identical prompts within the request and scores only
 the applicable answer codes.
 
+#### Cambricon MLU
+
+On MLU, D3 uses the Cambricon Qwen3.5 backbone for floating-point and INT8
+inference. Its vision encoder pairs the MLU rotary cache with MLU attention.
+This also applies to the dummy images used for memory profiling at startup.
+Keep the normal image limit when serving multimodal requests.
+
+##### Load-time INT8
+
+For dense WeMM-Decision `prefix_bidir` checkpoints on the Cambricon vLLM
+0.29.0 image (vllm_mlu 0.17.0 and torch_mlu_ops 1.14.1), use the
+`/torch/venv3/pytorch_vllm` environment. Start with the same floating
+checkpoint for both runs and add `--mlu-int8` for the W8A8 run.
+
+```bash
+vllm-jev serve "$MODEL_PATH" --mlu-int8 --port 8000
+```
+
+The flag selects the load-time quantization subclass through vLLM's
+`--model-class-overrides`. vLLM logs a warning for that option. Leave
+`--quantization` and the CUDA D3Worker option unset. The checkpoint
+must fit in device memory at BF16 (default) or FP16 during loading. After
+vLLM loads and merges the projections, the worker converts one matrix at a
+time in memory. Each worker repeats this step on restart. The original files
+are unchanged. Prequantized checkpoints and LoRA are unsupported.
+
+The Naive backend uses one INT8 weight scale per output channel and computes
+activation scales per token. Conversion covers MLP gate/up and down, attention
+QKV and GDN QKVZ, BA and output projections. Attention output projection,
+convolution, recurrent states, vision and readout retain their original
+precision. Look for `D3 MLU W8A8 ready` and the per-projection counts.
+For single-card Lite expect 144 fused projections across 32 layers.
+Compare probabilities and answers with the floating baseline on representative
+requests before rollout. Remove `--mlu-int8` and restart to restore that baseline.
+
+#### Shared prefill on MLU
+
+On the Cambricon vLLM 0.29.0 image with torch_mlu 1.35.1, use one MLU and
+a WeMM-Decision `prefix_bidir` checkpoint. Enable sharing alone or combine
+it with dynamic W8A8 from the same floating checkpoint.
+
+```bash
+vllm-jev serve "$MODEL_PATH" --mlu-shared-state --mlu-int8 --port 8000
+```
+
+The flag selects `vllm_jev.d3_mlu_worker.D3MLUWorker`. Leave `--worker-cls`
+unset. Keep the V1 runner, whole prompts, prefix caching off, and full
+prefill graphs off. The worker checks for 16 GDN key heads, 32 or 48 value
+heads, head size 128 and width-four convolutions. Look for
+`D3 MLU shared State ready` and, with INT8, `D3 MLU W8A8 ready`.
+
+Within a text-only `/v1/systemone` request, each group of up to 16 distinct
+questions that fits the prompt limit runs the State once. Each branch gets
+its own copy of the convolution history and FP32 GDN state. Variable-length
+attention gathers State KV for each question and excludes other questions.
+Long groups split at the prompt limit. Single questions and image requests
+keep their usual prompt format. No State persists across requests.
+
+Check `metadata.compute_tokens` for the packed token count. The logical
+`usage.input_tokens` still counts a full prompt per question. To validate,
+repeat the same multi-question request with only `--mlu-shared-state`
+removed, keeping quantization fixed. Compare answers and probabilities,
+then measure QPS, p95 latency and peak memory with representative lengths.
+Removing the sharing flag and restarting restores separate prompts.
+
+The MLU worker uses the vendor Qwen GDN convolution wrapper. If
+`cnnlCausalConvolutionForward` rejects a batch with `CNNL_STATUS_BAD_PARAM`,
+the worker logs `D3 MLU shared State using tensor convolution` once and
+recomputes that batch's convolution from the original token histories.
+State sharing and W8A8 stay enabled. The tensor path may be slower.
+The next batch tries the native kernel again.
+
+#### Shared prefill on CUDA
+
 To enable shared GPU prefill with vLLM 0.29.0, add
 `--worker-cls vllm_jev.d3_worker.D3Worker` to the serve command. Use one GPU,
 V1, whole prompts, and piecewise CUDA graphs or eager execution. Keep prefix

@@ -677,6 +677,7 @@ def test_cli_serves_d3_with_whole_prompt_last_state_pooling(
     cli.main()
     assert calls["env"]["VLLM_USE_V2_MODEL_RUNNER"] == "0"
     argv = calls["argv"]
+    assert "--model-class-overrides" not in argv
     if mode == "prefix_bidir":
         assert "--enforce-eager" not in argv
         assert "--no-enable-chunked-prefill" in argv
@@ -701,6 +702,44 @@ def test_cli_serves_d3_with_whole_prompt_last_state_pooling(
         "size": d3.IMAGE_SIZE
     }
     assert argv[argv.index("--served-model-name") + 1] == str(source.resolve())
+
+
+def test_cli_mlu_int8_is_opt_in(tmp_path, monkeypatch, fake_tokenizer):
+    from vllm_jev import cli, native_models
+
+    source = make_release(tmp_path / "release", attention="prefix_bidir")
+    output = native_models.prepare_local(source, tmp_path / "workspace")
+    calls = []
+    monkeypatch.setattr(cli.os, "execvpe", lambda exe, argv, env: calls.append(argv))
+    monkeypatch.setattr(cli.sys, "platform", "linux")
+    args = ["vllm-jev", "serve", str(output), "--mlu-int8"]
+    monkeypatch.setattr(cli.sys, "argv", args)
+    cli.main()
+    argv = calls[0]
+    assert "--mlu-int8" not in argv and "--quantization" not in argv
+    assert json.loads(argv[argv.index("--model-class-overrides") + 1]) == {
+        D3_PREFIX_ARCHITECTURE: "vllm_jev.d3_mlu:MLUInt8D3ForEmbedding"
+    }
+    for flag in ("--quantization=naive", "-q", "--model-class-overrides"):
+        monkeypatch.setattr(cli.sys, "argv", [*args, flag, "naive"])
+        with pytest.raises(SystemExit, match="2"):
+            cli.main()
+    assert len(calls) == 1
+    for flags in (args[:3], args):
+        monkeypatch.setattr(cli.sys, "argv", [*flags, "--mlu-shared-state"])
+        cli.main()
+        argv = calls[-1]
+        assert "--mlu-shared-state" not in argv
+        assert argv[argv.index("--worker-cls") + 1] == d3.D3_MLU_WORKER
+        assert ("--model-class-overrides" in argv) == ("--mlu-int8" in flags)
+        assert "--no-enable-chunked-prefill" in argv
+        assert "--no-enable-prefix-caching" in argv
+    monkeypatch.setattr(
+        cli.sys, "argv", [*args, "--mlu-shared-state", "--worker-cls=other"]
+    )
+    with pytest.raises(SystemExit, match="2"):
+        cli.main()
+    assert len(calls) == 3
 
 
 def test_vllm_backbone_maps_weights_and_requires_whole_prompts():
@@ -803,7 +842,8 @@ def test_image_cap_equals_the_release_engine():
         assert actual.tobytes() == expected.tobytes()
 
 
-def test_shared_multi_text(tmp_path, monkeypatch):
+@pytest.mark.parametrize("worker", [d3.D3_WORKER, d3.D3_MLU_WORKER])
+def test_shared_multi_text(tmp_path, monkeypatch, worker):
     def tokenize(self, text, add_special_tokens, return_offsets_mapping):
         assert not add_special_tokens and return_offsets_mapping
         return {
@@ -850,7 +890,11 @@ def test_shared_multi_text(tmp_path, monkeypatch):
     )
     assert response["usage"]["input_tokens"] == sum(len(r[2]) for r in optimized)
     assert "compute_tokens" not in response["metadata"]
-    service.state_once = True
+    engine.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(worker_cls=worker)
+    )
+    service = d3.D3Service(engine, tmp_path, "Rover00/WeMM-JEV", 4096)
+    assert service.state_once
     vectors = torch.stack(engine.states)
 
     async def encode(prompt, pooling_params, request_id):

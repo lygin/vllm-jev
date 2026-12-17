@@ -69,6 +69,16 @@ def main() -> None:
         default="auto",
         help="Checkpoint protocol (default: auto).",
     )
+    serve.add_argument(
+        "--mlu-int8",
+        action="store_true",
+        help="Convert floating WeMM-Decision prefix_bidir projections to W8A8 on MLU at load time.",
+    )
+    serve.add_argument(
+        "--mlu-shared-state",
+        action="store_true",
+        help="Share State prefill across text questions in a WeMM-Decision request on one MLU.",
+    )
     arguments = sys.argv[1:]
     if sys.platform == "darwin":
         serve.add_argument("--host", default="127.0.0.1")
@@ -399,12 +409,50 @@ def main() -> None:
                 ),
             ]
         )
+    mlu_flag = "--mlu-shared-state" if args.mlu_shared_state else "--mlu-int8"
+    if (args.mlu_int8 or args.mlu_shared_state) and not is_d3:
+        parser.error(f"{mlu_flag} requires a WeMM-Decision prefix_bidir checkpoint")
     if is_d3:
         from .d3 import NATIVE_ORDER, SERVE_MAX_LENGTH, context_order, image_size
         from .pplx import PROTOCOL as PPLX_PROTOCOL
         from .pplx import check_template
 
         d3 = json.loads(d3_manifest.read_text())
+        if args.mlu_int8 or args.mlu_shared_state:
+            from . import D3_PREFIX_ARCHITECTURE
+            from .d3 import D3_MLU_WORKER, PROTOCOL
+
+            if (
+                d3["prompt_protocol"] != PROTOCOL
+                or d3["attention_mode"] != "prefix_bidir"
+                or d3["architecture"] != D3_PREFIX_ARCHITECTURE
+            ):
+                parser.error(
+                    f"{mlu_flag} requires a WeMM-Decision prefix_bidir checkpoint"
+                )
+            if args.mlu_shared_state:
+                if any(
+                    arg.partition("=")[0].replace("_", "-") == "--worker-cls"
+                    for arg in extra
+                ):
+                    parser.error("--mlu-shared-state sets --worker-cls automatically")
+                defaults.extend(["--worker-cls", D3_MLU_WORKER])
+        if args.mlu_int8:
+            for arg in extra:
+                key = arg.partition("=")[0].replace("_", "-")
+                if key in ("-q", "--quantization", "--model-class-overrides"):
+                    parser.error(f"--mlu-int8 conflicts with {key}")
+            # This mapping also separates vLLM's compilation cache from BF16.
+            defaults.extend(
+                [
+                    "--model-class-overrides",
+                    json.dumps(
+                        {
+                            D3_PREFIX_ARCHITECTURE: "vllm_jev.d3_mlu:MLUInt8D3ForEmbedding"
+                        }
+                    ),
+                ]
+            )
         if d3["prompt_protocol"] == PPLX_PROTOCOL:
             try:
                 check_template(template)
