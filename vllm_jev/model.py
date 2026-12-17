@@ -222,23 +222,36 @@ class VllmD3PrefixQwen35ForEmbedding(VllmD3Qwen35ForEmbedding):
             raise RuntimeError("no Qwen3.5 full attention layers for d3 prefix_bidir")
         self._d3_layer_name = layers[0].layer_name
         self._d3_flash = None
+        self._d3_flash_version = None
         if (
             not _D3_KUNLUN
             and current_platform.is_cuda()
             and os.getenv("VLLM_JEV_D3_FLASH_ATTN", "1") != "0"
-            and all(
-                getattr(layer.impl, "vllm_flash_attn_version", None) == 3
-                for layer in layers
-            )
         ):
-            # Reuse the FA3 implementation already selected by vLLM for these
-            # encoder layers. Other platforms retain the rectangular SDPA path.
-            from vllm.vllm_flash_attn import flash_attn_varlen_func
+            from .d3 import D3_WORKER
 
-            self._d3_flash = functools.partial(flash_attn_varlen_func, fa_version=3)
+            # Match the installed encoder backend. Only opt the SM120 D3
+            # worker into FA2. Other FA2 callers retain rectangular SDPA.
+            parallel = getattr(vllm_config, "parallel_config", None)
+            sm120 = getattr(
+                parallel, "worker_cls", None
+            ) == D3_WORKER and torch.cuda.get_device_capability() == (12, 0)
+            version = 2 if sm120 else 3
+            if all(
+                getattr(layer.impl, "vllm_flash_attn_version", None) == version
+                for layer in layers
+            ):
+                from vllm.vllm_flash_attn import flash_attn_varlen_func
+
+                self._d3_flash_version = version
+                self._d3_flash = functools.partial(
+                    flash_attn_varlen_func, fa_version=version
+                )
         logging.getLogger(__name__).info(
             "D3 prefix_bidir using %s for %d full-attention layers",
-            "batched FlashAttention 3" if self._d3_flash else "SDPA",
+            f"batched FlashAttention {self._d3_flash_version}"
+            if self._d3_flash
+            else "SDPA",
             len(layers),
         )
         for layer in layers:

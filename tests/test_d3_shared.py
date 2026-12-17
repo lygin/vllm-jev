@@ -132,12 +132,19 @@ def test_branch_conv():
         )
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires Hopper FlashInfer")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA FlashInfer")
 @torch.inference_mode()
-def test_hopper_gdn_state_fork():
-    if torch.cuda.get_device_capability()[0] != 9:
-        pytest.skip("requires Hopper")
-    from flashinfer.gdn_prefill import chunk_gated_delta_rule as rule
+@pytest.mark.parametrize("heads", [32, 48])
+def test_gdn_state_fork(heads):
+    capability = torch.cuda.get_device_capability()
+    if capability == (12, 0):
+        from vllm_jev.d3_sm120 import sm120_rule
+
+        rule = sm120_rule()
+    elif capability[0] == 9:
+        from flashinfer.gdn_prefill import chunk_gated_delta_rule as rule
+    else:
+        pytest.skip("requires Hopper or SM120")
 
     device = torch.device("cuda")
     _, batch, _ = plan([(71, 82, 46), (1000, 100, 100)], device, None)
@@ -151,8 +158,14 @@ def test_hopper_gdn_state_fork():
         torch.nn.functional.normalize(rand(total, 16, 128), dim=-1).bfloat16()
         for _ in range(2)
     ]
-    v = rand(total, 32, 128).bfloat16()
-    args = (q, k, v, torch.sigmoid(rand(total, 32) + 3), torch.sigmoid(rand(total, 32)))
+    v = rand(total, heads, 128).bfloat16()
+    args = (
+        q,
+        k,
+        v,
+        torch.sigmoid(rand(total, heads) + 3),
+        torch.sigmoid(rand(total, heads)),
+    )
     out = torch.empty_like(v)
     batch.recurrent(rule, tuple(x.index_select(0, batch.order) for x in args), out)
     for start, state, left, end in (

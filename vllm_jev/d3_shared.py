@@ -78,7 +78,7 @@ class GDNBatch:
 
 
 def plan(rows, device, flash):
-    """Build FA3 visibility, RoPE indices and the two GDN batches once per step."""
+    """Build FlashAttention visibility, RoPE indices and the two GDN batches once per step."""
     cu_q, cu_k, kv, positions = [0], [0], [], []
     cu_s, cu_b, owners = [0], [0], []
     state_history, suffix_history, readout = [], [], []

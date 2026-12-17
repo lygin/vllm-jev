@@ -227,15 +227,24 @@ release file hashes. For text requests with multiple questions it tokenizes
 the state once, combines identical prompts within the request and scores only
 the applicable answer codes.
 
-To test shared GPU prefill on one H20 with vLLM 0.29.0, add
-`--worker-cls vllm_jev.d3_worker.D3Worker` to the same serve command. The same
-option works for Pro and Flash checkpoints with compatible GDN layouts,
-including Pro's 48 GDN layers and 48 value heads. This experimental worker
-requires V1, FA3 and FlashInfer GDN with whole prompts, 128-wide GDN heads and
-width-four convolutions. The GDN layer count is checked against the
-checkpoint's own `layer_types`, not hardcoded to Lite's 24 layers.
-Use piecewise CUDA graphs or eager execution. Keep prefix caching and chunked
-prefill disabled. Remove the worker option to return to separate GPU prompts.
+To enable shared GPU prefill with vLLM 0.29.0, add
+`--worker-cls vllm_jev.d3_worker.D3Worker` to the serve command. Use one GPU,
+V1, whole prompts, and piecewise CUDA graphs or eager execution. Keep prefix
+caching and chunked prefill disabled. The worker checks the GDN layer count
+against the checkpoint's `layer_types`, including Pro's 48 GDN layers. It
+requires width-four convolutions and 128-wide GDN heads.
+
+- Hopper (H20) uses FA3 and vLLM's FlashInfer GDN backend.
+- SM120 (RTX PRO 5000 Blackwell) uses FA2 and supports 16 key heads with
+  32 or 48 value heads. Use a CUDA build with SM120 FA2 kernels and
+  FlashInfer's SM120 CuTe DSL kernel (target version `flashinfer-python==0.6.18`).
+  Leave the FlashAttention version on auto and select `--attention-backend
+  FLASH_ATTN` if necessary. vLLM may report Triton for native GDN. The worker
+  calls FlashInfer directly for eligible D3 text batches. At startup it tests
+  FA2 visibility, FP32 recurrent state transfer and output writes. Look for
+  `D3Worker SM120 FA2 + FlashInfer GDN ready` before sending traffic.
+
+Remove the worker option to return to separate GPU prompts.
 
 The worker packs up to 16 distinct questions per group within the model length
 limit. It restarts each question's positions, convolution history and GDN
@@ -249,12 +258,12 @@ For these checkpoints, single text questions use a fixed ChatML wrapper,
 a direct tokenizer boundary lookup and a readout limited to valid options.
 The optimization stores no request content. When every request in the batch
 is a single text question, `D3Worker` takes lengths directly from the V1 runner
-and uploads FA3 and GDN indices together. A fused Triton kernel computes the
+and uploads FlashAttention and GDN indices together. A fused Triton kernel computes the
 causal convolution, SiLU, Q/K normalization and gates. FlashInfer starts each
 row from zero and writes its outputs directly, without updating the recurrent
 cache. Other batches retain their existing execution paths. The fused kernel
-targets the 4B GDN shape with 32 value heads; Pro's 48 value heads fall back
-to vLLM's GDN implementation for single-question batches.
+handles 32 value heads on both platforms and 48 on SM120. On Hopper, Pro
+keeps vLLM's native single-question GDN implementation.
 
 Set `VLLM_JEV_D3_SINGLE=0` and restart to disable just the single-question
 changes. For an A/B test keep the same worker, precision and graph settings.
@@ -268,7 +277,7 @@ shares a cached state with another request.
 
 #### Decision-Lite readout and GDN profiling
 
-With the Hopper D3Worker, the dense 32-layer, 2560-wide Lite model and LAST
+With D3Worker, the dense 32-layer, 2560-wide Lite model and LAST
 embedding pooling, the compiled decoder runs through the final attention gate.
 The output projection, MLP and final norm run outside the compiled decoder on
 the last row of each question. Mixed batches also keep the last row of each
@@ -285,12 +294,14 @@ across layers and excludes the surrounding GEMMs. Single batches report prep
 and rule. Shared batches separate prep, state, fork, questions and scatter.
 Check that fast_layers is 24 and fallback_layers is zero on Lite.
 
-Benchmark the recurrence alone on a free Hopper GPU with synthetic BF16
-inputs, 1000 state tokens and 100 tokens per question. The optional second
-command requires flash_qla and checks agreement before reporting its timing.
+Benchmark the recurrence alone on a free Hopper or SM120 GPU with synthetic BF16
+inputs, 1000 state tokens and 100 tokens per question. Use 32 value heads for Lite
+and 48 for Pro. The optional Hopper comparison requires flash_qla and checks
+agreement before reporting its timing.
 
 ```bash
 python -m vllm_jev.d3_bench --batch 1 2 4 8 12 --questions 1 4
+python -m vllm_jev.d3_bench --value-heads 48 --batch 1 4 8 --questions 1 4
 python -m vllm_jev.d3_bench --flashqla --batch 1 2 4 8 12 --questions 1 4
 ```
 

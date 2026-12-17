@@ -1,4 +1,4 @@
-"""Opt-in V1 worker for shared-state d3 prefix_bidir prefill on Hopper."""
+"""Opt-in V1 worker for shared-state d3 prefix_bidir prefill on Hopper and SM120."""
 
 import json
 import logging
@@ -38,28 +38,31 @@ def _model_kwargs(runner, original):
     return kwargs
 
 
-def _core(layer, original, mixed_qkv, b, a, core_attn_out):
+def _core(layer, original, mixed_qkv, b, a, core_attn_out, *, sm120_rule=None):
     # Runs inside vLLM's existing opaque GDN op, outside Dynamo capture.
     batch = get_forward_context().additional_kwargs.get(_GDN_KEY)
     if batch is None:
         return original(mixed_qkv=mixed_qkv, b=b, a=a, core_attn_out=core_attn_out)
 
-    from flashinfer.gdn_prefill import chunk_gated_delta_rule
+    if sm120_rule is None:
+        from flashinfer.gdn_prefill import chunk_gated_delta_rule as rule
+    else:
+        rule = sm120_rule
 
     trace = getattr(batch, "trace", None)
     if trace is not None:
         trace.mark("begin")
     if isinstance(batch, SingleBatch):
-        if not batch.supports(layer, mixed_qkv, b, a, core_attn_out):
+        if not batch.supports(
+            layer, mixed_qkv, b, a, core_attn_out, sm120=sm120_rule is not None
+        ):
             result = original(
                 mixed_qkv=mixed_qkv, b=b, a=a, core_attn_out=core_attn_out
             )
             if trace is not None:
                 trace.mark("fallback")
             return result
-        return batch.forward(
-            layer, mixed_qkv, b, a, core_attn_out, chunk_gated_delta_rule
-        )
+        return batch.forward(layer, mixed_qkv, b, a, core_attn_out, rule)
 
     from vllm.third_party.flash_linear_attention.ops import fused_post_conv_prep
 
@@ -76,21 +79,38 @@ def _core(layer, original, mixed_qkv, b, a, core_attn_out):
         apply_l2norm=True,
         output_g_exp=True,
     )
-    batch.recurrent(chunk_gated_delta_rule, inputs, core_attn_out)
+    batch.recurrent(rule, inputs, core_attn_out)
 
 
-def _model_layers(model, text_config):
+def _model_layers(model, text_config, *, sm120=False):
     """Check the loaded model against the GDN layout its config declares."""
     layers = [m for name, m in model.named_modules() if name.endswith(".linear_attn")]
     types = getattr(text_config, "layer_types", None)
     declared = types.count("linear_attention") if types is not None else len(layers)
     problems = []
-    if getattr(model, "_d3_flash", None) is None:
-        problems.append("full-attention layers are not using FA3")
-    if len(layers) != declared:
+    fa = 2 if sm120 else 3
+    if (
+        getattr(model, "_d3_flash", None) is None
+        or getattr(model, "_d3_flash_version", None) != fa
+    ):
+        problems.append(f"full-attention layers are not using FA{fa}")
+    if not layers or len(layers) != declared:
         problems.append(f"found {len(layers)} GDN layers, config declares {declared}")
+    # On SM120 vLLM 0.29 selects Triton. Only packed D3 batches use
+    # FlashInfer directly. Dummy runs and ordinary requests keep vLLM's core.
+    allowed = ("triton", "flashinfer") if sm120 else ("flashinfer",)
+    for index, layer in enumerate(layers):
+        if layer.gdn_prefill_backend not in allowed:
+            problems.append(
+                f"GDN layer {index} has gdn_prefill_backend={layer.gdn_prefill_backend!r}, expected one of {allowed}"
+            )
+            break
+        if sm120 and (layer.num_k_heads != 16 or layer.num_v_heads not in (32, 48)):
+            problems.append(
+                f"unsupported SM120 GDN head layout {layer.num_k_heads}/{layer.num_v_heads}"
+            )
+            break
     for name, expected in (
-        ("gdn_prefill_backend", "flashinfer"),
         ("conv_kernel_size", 4),
         ("activation", "silu"),
         ("head_k_dim", 128),
@@ -108,7 +128,7 @@ def _model_layers(model, text_config):
         problems.append("GDN convolution must not have a bias")
     if problems:
         raise ValueError(
-            "D3Worker requires d3 prefix_bidir with FA3 and FlashInfer GDN: "
+            f"D3Worker requires d3 prefix_bidir with FA{fa} and FlashInfer GDN: "
             + "; ".join(problems)
         )
     return layers
@@ -121,6 +141,8 @@ class D3Worker(Worker):
         config = self.vllm_config
         if config.compilation_config.cudagraph_mode.mixed_mode() == CUDAGraphMode.FULL:
             raise ValueError("D3Worker requires piecewise CUDA graphs or eager prefill")
+        capability = torch.cuda.get_device_capability()
+        sm120 = capability == (12, 0)
         path = Path(config.model_config.model) / MANIFEST_FILE
         # Lite, Pro and Flash exports have different files and sizes; any
         # d3 prefix_bidir checkpoint with a compatible GDN layout may use it.
@@ -131,17 +153,28 @@ class D3Worker(Worker):
             or config.use_v2_model_runner
             or config.cache_config.enable_prefix_caching
             or config.scheduler_config.enable_chunked_prefill
-            or torch.cuda.get_device_capability()[0] != 9
+            or (capability[0] != 9 and not sm120)
         ):
             raise ValueError(
-                "D3Worker requires a single Hopper GPU and a whole-prompt "
+                "D3Worker requires a single Hopper or SM120 GPU and a whole-prompt "
                 "d3 prefix_bidir checkpoint on V1"
             )
         super().load_model(load_dummy_weights=load_dummy_weights)
         runner = self.model_runner
         model = runner.get_model()
-        layers = _model_layers(model, config.model_config.hf_text_config)
         text = config.model_config.hf_text_config
+        layers = _model_layers(model, text, sm120=sm120)
+        rule = None
+        if sm120:
+            from .d3_sm120 import check_kernels
+
+            rule = check_kernels(model._d3_flash, text, layers[0])
+            logging.getLogger("vllm.vllm_jev.d3").info(
+                "D3Worker SM120 FA2 + FlashInfer GDN ready, K/V heads=%d/%d, native backend=%s",
+                layers[0].num_k_heads,
+                layers[0].num_v_heads,
+                layers[0].gdn_prefill_backend,
+            )
         if text.num_hidden_layers == 32 and text.hidden_size == 2560:
             enabled = os.getenv("VLLM_JEV_D3_READOUT", "1") != "0" and install_readout(
                 model, config
@@ -159,4 +192,6 @@ class D3Worker(Worker):
         )
         model.pooler.forward = partial(pool, model.pooler.forward)
         for layer in layers:
-            layer._forward_core = partial(_core, layer, layer._forward_core)
+            layer._forward_core = partial(
+                _core, layer, layer._forward_core, sm120_rule=rule
+            )

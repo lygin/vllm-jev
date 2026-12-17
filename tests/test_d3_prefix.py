@@ -79,7 +79,7 @@ def _reference_flash(
     fa_version,
 ):
     """Exercise packing and out= on CPU without loading a CUDA extension."""
-    assert not causal and fa_version == 3
+    assert not causal and fa_version in (2, 3)
     assert cu_seqlens_q.dtype == cu_seqlens_k.dtype == torch.int32
     qs, ks = cu_seqlens_q.tolist(), cu_seqlens_k.tolist()
     assert qs[0] == ks[0] == 0 and len(qs) == len(ks)
@@ -99,7 +99,7 @@ def _reference_flash(
     return out
 
 
-@pytest.mark.parametrize("flash", [False, True])
+@pytest.mark.parametrize("flash", [None, 2, 3])
 @pytest.mark.parametrize("enforce_eager", [False, True])
 @torch.inference_mode()
 def test_profile_then_packed_requests(monkeypatch, enforce_eager, flash):
@@ -114,6 +114,7 @@ def test_profile_then_packed_requests(monkeypatch, enforce_eager, flash):
     calls = []
 
     def fake_flash(**kwargs):
+        assert kwargs["fa_version"] == flash
         calls.append(kwargs["cu_seqlens_q"].tolist())
         return _reference_flash(**kwargs)
 
@@ -131,7 +132,7 @@ def test_profile_then_packed_requests(monkeypatch, enforce_eager, flash):
         torch.nn.Module.__init__(self)
         self.self_attn = torch.nn.Module()
         self.self_attn.attn = _attention()
-        self.self_attn.attn.impl.vllm_flash_attn_version = 3
+        self.self_attn.attn.impl.vllm_flash_attn_version = flash or 3
 
     def forward(self, inputs_embeds, **kwargs):
         assert "token_type_ids" not in kwargs
@@ -145,8 +146,14 @@ def test_profile_then_packed_requests(monkeypatch, enforce_eager, flash):
     vllm_config = SimpleNamespace(model_config=config)
     with pytest.raises(ValueError, match="encoder-only"):
         cls(vllm_config=vllm_config)
+    from vllm_jev.d3 import D3_WORKER
+
+    if flash == 2:
+        vllm_config.parallel_config = SimpleNamespace(worker_cls=D3_WORKER)
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args: (12, 0))
     config.hf_text_config.is_causal = False
     instance = cls(vllm_config=vllm_config)
+    assert instance._d3_flash_version == flash
     layer = instance.self_attn.attn
     ctx = ForwardContext(
         no_compile_layers={layer.layer_name: layer}, attn_metadata=None, slot_mapping={}
@@ -211,17 +218,18 @@ def test_profile_then_packed_requests(monkeypatch, enforce_eager, flash):
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="requires CUDA FlashAttention 3"
+    not torch.cuda.is_available(), reason="requires CUDA FlashAttention"
 )
 @torch.inference_mode()
-def test_hopper_flash_prefix_matches_sdpa():
+def test_flash_prefix_matches_sdpa():
     from vllm.vllm_flash_attn import flash_attn_varlen_func, is_fa_version_supported
 
     from vllm_jev.d3_prefix import _flash_batch
 
-    if not is_fa_version_supported(3):
-        pytest.skip("requires FlashAttention 3")
-    flash = partial(flash_attn_varlen_func, fa_version=3)
+    version = 2 if torch.cuda.get_device_capability() == (12, 0) else 3
+    if not is_fa_version_supported(version):
+        pytest.skip(f"requires FlashAttention {version}")
+    flash = partial(flash_attn_varlen_func, fa_version=version)
     spans = ((0, 63, 152), (152, 215, 270), (270, 271, 271))
     device = torch.device("cuda")
     plan = _flash_batch(spans, device, flash)

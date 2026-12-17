@@ -98,7 +98,7 @@ def _single_prep(
 def single_gdn_prep(x, weight, a, b, log_decay, bias, offsets):
     """Fuse width-four conv, SiLU, Q/K normalization and FlashInfer gates."""
     n = len(offsets)
-    h, hv, d = 16, 32, 128
+    h, hv, d = 16, a.shape[1], 128
     q = x.new_empty((n, h, d))
     k = torch.empty_like(q)
     v = x.new_empty((n, hv, d))

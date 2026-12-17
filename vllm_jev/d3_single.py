@@ -19,23 +19,29 @@ class SingleBatch:
     def readout(self):
         return self.cu_seqlens[1:] - 1
 
-    def supports(self, layer, mixed, b, a, output):
+    def supports(self, layer, mixed, b, a, output, *, sm120=False):
         n = len(self.offsets)
+        # Keep the Hopper Pro fallback. SM120 uses our FlashInfer prefill
+        # even when the stock vLLM layer has selected Triton.
+        heads = layer.num_v_heads if sm120 else 32
+        if sm120 and (layer.num_k_heads != 16 or heads not in (32, 48)):
+            return False
+        width_qkv = (2 * 16 + heads) * 128
         return (
             all(
                 t.ndim == 2
                 and t.shape[0] >= n
                 and t.shape[1] == width
                 and t.stride(1) == 1
-                for t, width in ((mixed, 8192), (a, 32), (b, 32))
+                for t, width in ((mixed, width_qkv), (a, heads), (b, heads))
             )
-            and layer.conv1d.weight.shape == (8192, 1, 4)
+            and layer.conv1d.weight.shape == (width_qkv, 1, 4)
             and all(
-                t.numel() == 32 and t.is_contiguous()
+                t.numel() == heads and t.is_contiguous()
                 for t in (layer.A_log, layer.dt_bias)
             )
             and output.shape[0] >= n
-            and output.shape[1:] == (32, 128)
+            and output.shape[1:] == (heads, 128)
             and output.is_contiguous()
             and output.dtype == mixed.dtype == torch.bfloat16
         )
@@ -83,7 +89,7 @@ def single_plan(rows, device, flash):
         max_k = max(max_k, total)
 
     # Upload just once. The int64 FlashInfer offsets come first so the
-    # remaining int32 FA3 indices never need alignment padding.
+    # remaining int32 FlashAttention indices never need alignment padding.
     size = 2 * len(starts) + len(cu_q) + len(cu_k) + cu_k[-1] + starts[-1]
     host = torch.empty(
         size, device="cpu", dtype=torch.int32, pin_memory=device.type == "cuda"

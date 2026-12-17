@@ -108,6 +108,7 @@ def fake_model(gdn_layers, *, flash=True, **overrides):
     layer = SimpleNamespace(**values)
     return SimpleNamespace(
         _d3_flash=object() if flash else None,
+        _d3_flash_version=3,
         named_modules=lambda: [
             (f"layers.{index}.linear_attn", layer) for index in range(gdn_layers)
         ],
@@ -139,3 +140,76 @@ def test_model_layers_report_the_actual_mismatch():
             fake_model(24, conv1d=SimpleNamespace(bias=object())),
             config_with_gdn_layers(24),
         )
+
+
+def test_sm120_requires_fa2_and_valid_gdn(tmp_path, monkeypatch):
+    worker = make_worker(tmp_path, monkeypatch, release())
+    monkeypatch.setattr(d3_worker.torch.cuda, "get_device_capability", lambda: (12, 0))
+    with pytest.raises(RuntimeError, match="startup checks passed"):
+        worker.load_model()
+    monkeypatch.setattr(d3_worker.torch.cuda, "get_device_capability", lambda: (12, 1))
+    with pytest.raises(ValueError, match="SM120"):
+        worker.load_model()
+
+    model = fake_model(48, num_k_heads=16, num_v_heads=48, gdn_prefill_backend="triton")
+    cfg = config_with_gdn_layers(48)
+    with pytest.raises(ValueError, match="not using FA2"):
+        d3_worker._model_layers(model, cfg, sm120=True)
+    model._d3_flash_version = 2
+    layers = d3_worker._model_layers(model, cfg, sm120=True)
+    assert len(layers) == 48
+    with pytest.raises(ValueError, match="not using FA3"):
+        d3_worker._model_layers(model, cfg)
+    layers[0].num_k_heads = 8
+    with pytest.raises(ValueError, match="unsupported SM120 GDN head"):
+        d3_worker._model_layers(model, cfg, sm120=True)
+
+
+def test_sm120_startup_checks(monkeypatch):
+    import torch
+
+    from vllm_jev import d3_sm120
+
+    layer = SimpleNamespace(
+        num_k_heads=16,
+        num_v_heads=48,
+        conv1d=SimpleNamespace(weight=torch.empty(1, dtype=torch.bfloat16)),
+    )
+    text = SimpleNamespace(num_attention_heads=24, num_key_value_heads=4, head_dim=256)
+
+    def flash(*, q, k, v, out, cu_seqlens_q, cu_seqlens_k, causal, **kwargs):
+        assert not causal and cu_seqlens_q.tolist() == [0, 2, 4]
+        assert cu_seqlens_k.tolist() == [0, 2, 6]
+        assert q.shape == (4, 24, 256) and k.shape == (6, 4, 256)
+        out[:2] = v[:2].mean(0).repeat_interleave(6, dim=0)
+        out[2:] = v[2:].mean(0).repeat_interleave(6, dim=0)
+
+    def rule(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        *,
+        cu_seqlens,
+        output_final_state=False,
+        initial_state=None,
+        output=None,
+    ):
+        assert q.shape[1:] == (16, 128) and v.shape[1:] == (48, 128)
+        if output_final_state:
+            assert cu_seqlens.tolist() == [0, 1]
+            return v, v.float().unsqueeze(-1) * k.float().repeat_interleave(
+                3, dim=1
+            ).unsqueeze(-2)
+        assert cu_seqlens.tolist() == [0, 1, 2]
+        assert initial_state.shape == (2, 48, 128, 128)
+        output.copy_(initial_state[..., 0] * 128**-0.5)
+
+    monkeypatch.setattr(d3_sm120, "sm120_rule", lambda: rule)
+    assert d3_sm120.check_kernels(flash, text, layer) is rule
+    monkeypatch.setattr(d3_sm120, "sm120_rule", lambda: None)
+    with pytest.raises(RuntimeError, match="SM120 FlashInfer GDN"):
+        d3_sm120.check_kernels(flash, text, layer)
+    with pytest.raises(RuntimeError, match="SM120 FA2"):
+        d3_sm120.check_kernels(None, text, layer)

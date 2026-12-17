@@ -1,4 +1,4 @@
-"""Decision-Lite single text prefill, including ragged and padded batches."""
+"""Decision single text prefill, including ragged and padded batches."""
 
 import os
 from types import SimpleNamespace
@@ -39,7 +39,9 @@ def test_single_plan():
     reason="requires CUDA or Triton interpreter",
 )
 @torch.inference_mode()
-def test_fused_prep_and_stateless_output():
+@pytest.mark.parametrize("heads", [32, 48])
+def test_fused_prep_and_stateless_output(heads, monkeypatch):
+    sm120 = heads == 48
     device = torch.device("cpu" if os.getenv("TRITON_INTERPRET") else "cuda")
     _, batch = single_plan(ROWS, device, None)
     generator = torch.Generator(device=device).manual_seed(9908)
@@ -47,18 +49,23 @@ def test_fused_prep_and_stateless_output():
     def rand(*dims):
         return torch.randn(*dims, device=device, generator=generator)
 
-    x = rand(24, 12288).bfloat16()[:, :8192]
-    w = rand(8192, 1, 4).bfloat16()
-    b, a = rand(24, 64).bfloat16().chunk(2, dim=1)
-    log_decay = rand(32)
-    bias = rand(32).bfloat16()
+    width = (32 + heads) * 128
+    x = rand(24, width + heads * 128).bfloat16()[:, :width]
+    w = rand(width, 1, 4).bfloat16()
+    b, a = rand(24, 2 * heads).bfloat16().chunk(2, dim=1)
+    log_decay = rand(heads)
+    bias = rand(heads).bfloat16()
     layer = SimpleNamespace(
-        A_log=log_decay, dt_bias=bias, conv1d=SimpleNamespace(weight=w)
+        num_k_heads=16,
+        num_v_heads=heads,
+        A_log=log_decay,
+        dt_bias=bias,
+        conv1d=SimpleNamespace(weight=w),
     )
-    out = rand(24, 32, 128).bfloat16()
-    assert batch.supports(layer, x, b, a, out)
-    assert not batch.supports(layer, x, b, a, out[:15])
-    assert not batch.supports(layer, x[:, ::2], b, a, out)
+    out = rand(24, heads, 128).bfloat16()
+    assert batch.supports(layer, x, b, a, out, sm120=sm120)
+    assert not batch.supports(layer, x, b, a, out[:15], sm120=sm120)
+    assert not batch.supports(layer, x[:, ::2], b, a, out, sm120=sm120)
 
     def round_bf16(t):
         # Triton interpreter casts BF16 by dropping the low 16 bits.
@@ -68,9 +75,9 @@ def test_fused_prep_and_stateless_output():
 
     conv = []
     for row in x[:20].float().split([2, 11, 7]):
-        y = F.conv1d(row.T[None], w.float(), padding=3, groups=8192)
+        y = F.conv1d(row.T[None], w.float(), padding=3, groups=width)
         conv.append(round_bf16(F.silu(y[0, :, : len(row)].T)))
-    q, k, v = torch.cat(conv).view(20, 64, 128).split([16, 16, 32], dim=1)
+    q, k, v = torch.cat(conv).view(20, 32 + heads, 128).split([16, 16, heads], dim=1)
 
     def norm(t):
         return round_bf16(
@@ -97,11 +104,27 @@ def test_fused_prep_and_stateless_output():
             )
         output.fill_(42)
 
-    batch.forward(layer, x, b, a, out, rule)
+    if sm120:
+        from vllm_jev import d3_worker
+
+        ctx = SimpleNamespace(additional_kwargs={})
+        monkeypatch.setattr(d3_worker, "get_forward_context", lambda: ctx)
+
+        def native(**kwargs):
+            return "native"
+
+        def run():
+            return d3_worker._core(layer, native, x, b, a, out, sm120_rule=rule)
+
+        assert run() == "native"  # vLLM dummy run
+        ctx.additional_kwargs[d3_worker._GDN_KEY] = batch
+        assert run() is None
+    else:
+        batch.forward(layer, x, b, a, out, rule)
     assert (out[:20] == 42).all() and (out[20:] == 0).all()
 
 
-def test_pro_shape_falls_back_to_stock_gdn():
+def test_hopper_pro_shape_falls_back_to_stock_gdn():
     from vllm_jev.d3_single import SingleBatch
 
     batch = SingleBatch(torch.tensor([0, 1, 2]), torch.tensor([0, 3]))
@@ -149,12 +172,19 @@ def test_worker_routing():
     assert _model_kwargs(runner, default) == default()
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires Hopper FlashInfer")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA FlashInfer")
 @torch.inference_mode()
-def test_hopper_single_matches_separate_gdn():
-    if torch.cuda.get_device_capability()[0] != 9:
-        pytest.skip("requires Hopper")
-    from flashinfer.gdn_prefill import chunk_gated_delta_rule as rule
+@pytest.mark.parametrize("heads", [32, 48])
+def test_single_matches_separate_gdn(heads):
+    capability = torch.cuda.get_device_capability()
+    if capability == (12, 0):
+        from vllm_jev.d3_sm120 import sm120_rule
+
+        rule = sm120_rule()
+    elif capability[0] == 9 and heads == 32:
+        from flashinfer.gdn_prefill import chunk_gated_delta_rule as rule
+    else:
+        pytest.skip("requires SM120 or Hopper Lite")
     from vllm.third_party.flash_linear_attention.ops import fused_post_conv_prep
 
     device = torch.device("cuda")
@@ -166,19 +196,22 @@ def test_hopper_single_matches_separate_gdn():
     def rand(*dims):
         return torch.randn(*dims, generator=gen, device=device)
 
-    x = rand(size, 12288).bfloat16()[:, :8192]
-    w = rand(8192, 1, 4).bfloat16()
-    b, a = rand(size, 64).bfloat16().chunk(2, dim=1)
+    width = (32 + heads) * 128
+    x = rand(size, width + heads * 128).bfloat16()[:, :width]
+    w = rand(width, 1, 4).bfloat16()
+    b, a = rand(size, 2 * heads).bfloat16().chunk(2, dim=1)
     layer = SimpleNamespace(
-        A_log=rand(32), dt_bias=rand(32).bfloat16(), conv1d=SimpleNamespace(weight=w)
+        A_log=rand(heads),
+        dt_bias=rand(heads).bfloat16(),
+        conv1d=SimpleNamespace(weight=w),
     )
-    output = x.new_zeros((size + 3, 32, 128))
+    output = x.new_zeros((size + 3, heads, 128))
     batch.forward(layer, x, b, a, output, rule)
 
     start = 0
     for _, length in rows:
         end = start + length
-        y = F.conv1d(x[start:end].T[None].float(), w.float(), padding=3, groups=8192)
+        y = F.conv1d(x[start:end].T[None].float(), w.float(), padding=3, groups=width)
         conv = F.silu(y[0, :, :length].T.contiguous()).bfloat16()
         args = fused_post_conv_prep(
             conv,

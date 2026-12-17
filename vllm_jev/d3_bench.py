@@ -1,4 +1,4 @@
-"""Compare Decision-Lite GDN recurrence kernels on synthetic Hopper inputs."""
+"""Compare Decision GDN recurrence kernels on synthetic Hopper or SM120 inputs."""
 
 import argparse
 import json
@@ -7,7 +7,7 @@ import statistics
 import torch
 
 
-def _inputs(tokens, device):
+def _inputs(tokens, device, value_heads=32):
     def rand(heads, *dims):
         return torch.randn(tokens, heads, *dims, device=device)
 
@@ -15,10 +15,10 @@ def _inputs(tokens, device):
         torch.nn.functional.normalize(rand(16, 128), dim=-1).bfloat16()
         for _ in range(2)
     ]
-    v = rand(32, 128).bfloat16()
+    v = rand(value_heads, 128).bfloat16()
     # FlashInfer takes the decay factor, FlashQLA its natural logarithm.
-    decay = torch.sigmoid(rand(32) + 3)
-    return q, k, v, decay, torch.sigmoid(rand(32))
+    decay = torch.sigmoid(rand(value_heads) + 3)
+    return q, k, v, decay, torch.sigmoid(rand(value_heads))
 
 
 def _case(rule, args, batch, questions, state, suffix, *, qla=False):
@@ -78,6 +78,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--batch", nargs="+", type=int, default=[1, 2, 4, 8, 12])
     parser.add_argument("--questions", nargs="+", type=int, default=[1, 4])
+    parser.add_argument(
+        "--value-heads",
+        type=int,
+        choices=(32, 48),
+        default=32,
+        help="32 for Lite, 48 for Pro",
+    )
     parser.add_argument("--repeats", type=int, default=30)
     parser.add_argument(
         "--flashqla", action="store_true", help="also verify and time flash_qla"
@@ -85,9 +92,17 @@ def main():
     opts = parser.parse_args()
     if min(*opts.batch, *opts.questions, opts.repeats) <= 0:
         parser.error("batch, questions and repeats must be positive")
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9:
-        parser.error("requires a CUDA Hopper device")
-    from flashinfer.gdn_prefill import chunk_gated_delta_rule as flashinfer
+    capability = (
+        torch.cuda.get_device_capability() if torch.cuda.is_available() else None
+    )
+    if capability == (12, 0):
+        from .d3_sm120 import sm120_rule
+
+        flashinfer = sm120_rule()
+    elif capability is not None and capability[0] == 9:
+        from flashinfer.gdn_prefill import chunk_gated_delta_rule as flashinfer
+    else:
+        parser.error("requires a CUDA Hopper or SM120 device")
 
     if opts.flashqla:
         from flash_qla import chunk_gated_delta_rule as flashqla
@@ -96,11 +111,12 @@ def main():
     for questions in opts.questions:
         for batch in opts.batch:
             tokens = batch * (1000 + questions * 100)
-            args = _inputs(tokens, "cuda")
+            args = _inputs(tokens, "cuda", opts.value_heads)
             case = (args, batch, questions, 1000, 100)
             baseline = _case(flashinfer, *case)
             result = dict(
                 batch=batch,
+                value_heads=opts.value_heads,
                 questions=questions,
                 tokens=tokens,
                 flashinfer_ms=_time(baseline, opts.repeats),
